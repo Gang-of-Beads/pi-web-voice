@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { dictationEnabled, dictationGlyph, dictationLabel, dictationOffered, dictationStatus } from "../composerVoice.js";
+import { dictationEnabled, dictationLabel, dictationOffered, dictationStatus } from "../composerVoice.js";
 import type { VoiceCaptureState } from "./voiceCapture.js";
 
 const configured = { endpoint: "https://stt.example/v1" };
@@ -49,15 +49,11 @@ describe("what a running turn is allowed to disable", () => {
 
 describe("how the control reads", () => {
   it("names the streaming and batch cases differently", () => {
-    const streaming = dictationLabel({ kind: "idle" }, { ...configured, streaming: { protocol: "browser" } });
+    const streaming = dictationLabel({ kind: "idle" }, { ...configured, streaming: { protocol: "azure-speech", url: "wss://stt.example/v1" } });
     const batch = dictationLabel({ kind: "idle" }, configured);
 
     expect(streaming).not.toBe("");
     expect(batch).not.toBe("");
-  });
-
-  it("shows a stop glyph only while capture is active", () => {
-    expect(dictationGlyph({ kind: "listening" })).toBe("\u25A0");
-    expect(dictationGlyph({ kind: "idle" })).toBe("\u25CF");
+    expect(streaming).not.toBe(batch);
   });
 });

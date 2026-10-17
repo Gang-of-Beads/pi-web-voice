@@ -1,16 +1,59 @@
 {
-  "name": "@pi-web/voice-plugin",
-  "private": true,
+  "name": "@gang-of-beads/pi-web-voice",
+  "version": "0.1.0",
+  "description": "PI WEB plugin for voice dictation: a Dictate button in the composer that turns speech into prompt text through Azure Speech, with the subscription key kept on the machine.",
+  "license": "MIT",
   "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-web",
+    "pi-web-plugin",
+    "dictation"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Gang-of-Beads/pi-web-voice.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Gang-of-Beads/pi-web-voice/issues"
+  },
+  "homepage": "https://github.com/Gang-of-Beads/pi-web-voice#readme",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "piWeb": {
     "plugins": [
       {
         "id": "voice",
-        "browserRoot": ".",
-        "module": "pi-web-plugin.js",
-        "serverModule": "server-plugin.js",
+        "browserRoot": "dist/browser",
+        "module": "dist/browser/pi-web-plugin.js",
+        "serverModule": "dist/server-plugin.js",
         "machineSpecific": true
       }
     ]
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test && npm run build && git diff --exit-code -- dist"
+  },
+  "devDependencies": {
+    "@gang-of-beads/pi-web-plugin-api": "^0.1.0-alpha.4",
+    "@types/node": "^24.13.3",
+    "esbuild": "^0.28.2",
+    "happy-dom": "^20.11.1",
+    "lit": "^3.3.3",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.10"
   }
 }
