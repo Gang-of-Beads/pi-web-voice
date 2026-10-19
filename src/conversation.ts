@@ -489,7 +489,8 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     const close = (): void => { handle?.close(); };
     handle = ui.showDialog({
       label: "Voice conversation",
-      content: html`<div style="display:grid;gap:10px">
+      presentation: "alert",
+      content: html`<div style="display:grid;gap:10px;padding:var(--pi-space-4,12px) var(--pi-space-5,16px)">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
           <strong>Voice conversation</strong>
           <button type="button" aria-label="Close" title="Close" style="display:inline-grid;place-items:center;min-width:44px;min-height:44px;border:0;background:none;color:inherit;cursor:pointer" @click=${close}>${ui.renderCloseIcon?.() ?? "Close"}</button>
