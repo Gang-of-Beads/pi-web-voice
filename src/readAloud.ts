@@ -1,8 +1,7 @@
 import type { ComposerContribution, ComposerRuntimeContext, ComposerStatusLine, MessageActionContribution, MessageActionRow, PluginActivationContext, PluginDialogHandle, SessionFactScope, SessionRunEndedFact, WorkspacePanelContext, WorkspacePanelContribution } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
 import { createConversation, modelReadiness, type ConversationDeps, type ModelReadiness } from "./conversation.js";
-import type { SendMode } from "./lib/conversationStep.js";
+import type { Duplex, SendMode } from "./lib/conversationStep.js";
 import { defineVoicePageOpened, renderVoicePage, VOICE_PAGE_ID, type VoicePageConversation, type VoicePageView } from "./voicePage.js";
-import { deviceClass, handsFreeOffered } from "./lib/handsFree.js";
 import { ReadAloudPlayer, sameScope, type ReadingSource, type ReadingWords, type SpeechEngine, type SpeechScope } from "./lib/readAloudPlayer.js";
 import { runEndReading, type RunEndReading } from "./lib/playbackStep.js";
 import { runFailedSentence } from "./lib/speakableText.js";
@@ -26,12 +25,12 @@ import type { ReadAloudSettings } from "./voiceSettings.js";
  * and conversation mode (conversation.ts), and the Voice control opens it;
  * a host that cannot open a page gets the small dialog with this device's
  * rows instead. While a conversation is on for the session on screen, the
- * Voice control is Talk, and a run that ends is reported by the auxiliary
+ * Voice control ends it, and a run that ends is reported by the auxiliary
  * model instead of read.
  */
 
 const READ_REPLIES_KEY = "pi-web-voice.read-replies";
-const HANDS_FREE_KEY = "pi-web-voice.hands-free";
+const DUPLEX_KEY = "pi-web-voice.duplex";
 const SEND_MODE_KEY = "pi-web-voice.send-mode";
 
 export interface ReadAloud {
@@ -113,13 +112,26 @@ function storeSendMode(mode: SendMode): void {
   }
 }
 
-function readRepliesOn(): boolean {
-  return switchOn(READ_REPLIES_KEY);
+/** This device's duplex: barge-in only when stored, auto-pause otherwise. */
+function storedDuplex(): Duplex {
+  try {
+    return localStorage.getItem(DUPLEX_KEY) === "barge-in" ? "barge-in" : "auto-pause";
+  } catch {
+    return "auto-pause";
+  }
 }
 
-/** The Hands-free switch exists only on a device class whose device test passed. */
-function handsFreeOfferedHere(): boolean {
-  return typeof navigator !== "undefined" && handsFreeOffered(deviceClass(navigator));
+function storeDuplex(duplex: Duplex): void {
+  try {
+    if (duplex === "barge-in") localStorage.setItem(DUPLEX_KEY, "barge-in");
+    else localStorage.removeItem(DUPLEX_KEY);
+  } catch {
+    // The page reads the stored choice back, so a browser that keeps nothing stays on auto-pause.
+  }
+}
+
+function readRepliesOn(): boolean {
+  return switchOn(READ_REPLIES_KEY);
 }
 
 function pageVisible(): boolean {
@@ -132,7 +144,7 @@ const NOTE_STYLE = "margin:0;color:var(--pi-muted);font-size:0.9em";
 export function createReadAloud(context: PluginActivationContext, deps: {
   readonly settings: () => ReadAloudSettings;
   readonly requestToken: () => Promise<SpeechCredential>;
-  readonly dictation: ConversationDeps["dictation"];
+  readonly listening: ConversationDeps["listening"];
 }): ReadAloud {
   const { html, svg } = context;
   let ownMachineId: string | undefined;
@@ -170,9 +182,9 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     player,
     unlockSpeech: () => { engine()?.unlock(); },
     voiceLanguage: () => (deps.settings().voice.startsWith("zh") ? "zh" : "en"),
-    dictation: deps.dictation,
+    listening: deps.listening,
     sendMode,
-    handsFree: () => handsFreeOfferedHere() && switchOn(HANDS_FREE_KEY),
+    duplex: storedDuplex,
     boardStreaming: (scope) => context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.streaming,
     redraw: () => { redraw(); },
   });
@@ -347,7 +359,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     run: (composerContext) => {
       const scope = composerScope(composerContext);
       if (conversation.isOn(scope)) {
-        conversation.talk(composerContext);
+        conversation.end(scope);
         return;
       }
       engine()?.unlock();
@@ -394,9 +406,9 @@ export function createReadAloud(context: PluginActivationContext, deps: {
   function askModel(): void {
     const call = context.callOperation;
     if (call === undefined) return;
-    model = { line: { text: "Checking which model Voice may use…", severity: "info" }, blocksStart: false, autoSend: model?.autoSend };
+    model = { line: { text: "Checking which model the conversation may use…", severity: "info" }, blocksStart: false, autoSend: model?.autoSend };
     call("conversation.status").then((answer) => { model = modelReadiness(answer); }, (error: unknown) => {
-      model = { line: { text: `Could not ask this machine which model Voice may use: ${describeError(error)}`, severity: "problem" }, blocksStart: false, autoSend: undefined };
+      model = { line: { text: `Could not ask this machine which model the conversation may use: ${describeError(error)}`, severity: "problem" }, blocksStart: false, autoSend: undefined };
     }).finally(redraw);
   }
 
@@ -405,10 +417,12 @@ export function createReadAloud(context: PluginActivationContext, deps: {
   }
 
   function pageConversation(scope: SpeechScope | undefined): VoicePageConversation {
-    if (scope === undefined) return { kind: "unavailable", line: { text: "Open a session to talk it over with Voice.", severity: "info" } };
-    if (!deps.dictation.offered()) return { kind: "unavailable", line: { text: "Conversation listens through dictation, which is not configured for Voice (plugins.voice.settings.endpoint).", severity: "problem" } };
+    if (scope === undefined) return { kind: "unavailable", line: { text: "Open a session to start a conversation.", severity: "info" } };
+    const cannotListen = deps.listening.unavailable();
+    if (cannotListen !== undefined) return { kind: "unavailable", line: { text: cannotListen, severity: "problem" } };
     if (!conversation.offered()) return { kind: "unavailable", line: { text: "Conversation needs a newer PI WEB.", severity: "problem" } };
-    if (conversation.isOn(scope)) return { kind: "on", state: conversation.status(scope) };
+    const controls = conversation.controls(scope);
+    if (controls !== undefined) return { kind: "on", state: conversation.status(scope), ...controls };
     if (model?.blocksStart === true) return { kind: "off", canStart: false, why: undefined };
     if (!sameScope(composerOnScreen === undefined ? undefined : composerScope(composerOnScreen), scope)) {
       return { kind: "off", canStart: false, why: "Conversation writes into this session's composer; open its chat first." };
@@ -442,9 +456,9 @@ export function createReadAloud(context: PluginActivationContext, deps: {
         readReplies: context.sessions === undefined ? undefined : readRepliesOn(),
         model: conversationView.kind === "unavailable" ? undefined : model?.line,
         sendMode: { mode: sendMode(), autoSend: model?.autoSend },
+        duplex: storedDuplex(),
         conversation: conversationView,
         log: conversation.log(scope),
-        handsFree: conversationView.kind !== "unavailable" && handsFreeOfferedHere() ? switchOn(HANDS_FREE_KEY) : undefined,
       };
       return renderVoicePage(html, context.ui, view, {
         opened: askModel,
@@ -460,8 +474,10 @@ export function createReadAloud(context: PluginActivationContext, deps: {
         },
         stopReading: () => { player.voiceTapped(); },
         end: () => { conversation.end(scope); },
+        stopSpeaking: () => { conversation.stopSpeaking(scope); },
+        useProposal: () => { conversation.useProposal(scope); },
         chooseSendMode: (mode) => { storeSendMode(mode); redraw(); },
-        toggleHandsFree: () => { storeSwitch(HANDS_FREE_KEY, !switchOn(HANDS_FREE_KEY)); redraw(); },
+        chooseDuplex: (duplex) => { storeDuplex(duplex); conversation.duplexChanged(); redraw(); },
       });
     },
   };

@@ -505,7 +505,7 @@ class SampleTap extends AudioWorkletProcessor {
 registerProcessor("sample-tap", SampleTap);
 `;
 async function captureMicrophoneSamples(onSamples) {
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
   const context = new AudioContext();
   const moduleUrl = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: "text/javascript" }));
   try {
@@ -949,6 +949,15 @@ function parseReadAloudSettings(settings) {
     maxChars: typeof maxChars === "number" && Number.isInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULT_SPEECH_MAX_CHARS
   };
 }
+var END_SILENCE_MS = { default: 1200, min: 400, max: 5e3 };
+function endSilenceMs(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= END_SILENCE_MS.min && value <= END_SILENCE_MS.max ? value : void 0;
+}
+function conversationEndSilenceMs(settings) {
+  const conversation = settings?.["conversation"];
+  const value = typeof conversation === "object" && conversation !== null ? Reflect.get(conversation, "endSilenceMs") : void 0;
+  return endSilenceMs(value) ?? END_SILENCE_MS.default;
+}
 function parseStreaming(value) {
   if (typeof value !== "object" || value === null) return void 0;
   const record = { ...value };
@@ -970,6 +979,7 @@ function isProtocol(value) {
 
 // src/lib/conversationStep.ts
 var STAY = (state) => ({ next: state, effect: "none" });
+var HEARING = ["listening", "waiting-for-agent", "briefing", "thinking", "confirming", "failed", "speaking"];
 function conversationStep(situation, event) {
   const { state } = situation;
   if (state === "off") {
@@ -985,46 +995,44 @@ function conversationStep(situation, event) {
       return state === "paused" ? STAY(state) : { next: "paused", effect: "pause" };
     case "page-visible":
       if (state !== "paused") return STAY(state);
-      return { next: situation.agentRunning ? "waiting-for-agent" : "ready", effect: "say-resumed" };
+      return { next: situation.agentRunning ? "waiting-for-agent" : "listening", effect: "say-resumed" };
     case "start":
       return STAY(state);
     case "run-started":
-      if (state === "waiting-for-agent" || state === "ready") return { next: "waiting-for-agent", effect: "stop-playback" };
+      if (state === "waiting-for-agent" || state === "listening") return { next: "waiting-for-agent", effect: "stop-playback" };
       return state === "confirming" ? { next: "waiting-for-agent", effect: "proposal-sent" } : STAY(state);
     case "run-ended":
-      if (state !== "waiting-for-agent" && state !== "ready") return STAY(state);
+      if (state !== "waiting-for-agent" && state !== "listening") return STAY(state);
       if (event.outcome === "completed") return { next: "briefing", effect: "brief" };
       return state === "waiting-for-agent" ? { next: "speaking", effect: "speak-run-end" } : STAY(state);
     case "aux-answered":
       if (state === "briefing") return { next: "speaking", effect: "speak-answer" };
       return state === "thinking" ? auxAnswered(situation, event.action, event.placement) : STAY(state);
     case "nothing-to-report":
-      return state === "briefing" ? { next: "ready", effect: "report-nothing" } : STAY(state);
+      return state === "briefing" ? { next: "listening", effect: "report-nothing" } : STAY(state);
     case "playback-done":
-      if (state !== "speaking") return STAY(state);
-      if (situation.handsFree) return { next: "listening", effect: "none" };
-      return { next: situation.proposal === "none" ? "ready" : "confirming", effect: "none" };
+      return state === "speaking" ? { next: afterSpeech(situation), effect: "none" } : STAY(state);
+    case "stop-speaking":
+      return state === "speaking" ? { next: afterSpeech(situation), effect: "stop-playback" } : STAY(state);
     case "voice-heard":
-      return state === "speaking" && situation.handsFree ? { next: "listening", effect: "stop-playback" } : STAY(state);
+      return state === "speaking" && situation.duplex === "barge-in" ? { next: afterSpeech(situation), effect: "stop-playback" } : STAY(state);
+    case "use-proposal":
+      return state === "confirming" && situation.proposal === "kept-out" ? { next: "confirming", effect: "write-kept-proposal" } : STAY(state);
     case "sent":
       return state === "sending" ? { next: "waiting-for-agent", effect: "say-sent" } : STAY(state);
     case "send-refused":
       return state === "sending" ? { next: "failed", effect: "report-failure" } : STAY(state);
-    case "talk-tapped":
-      return talkTapped(situation);
-    case "utterance-final":
-      if (state !== "listening") return STAY(state);
-      if (!event.heard) return { next: returnState(situation), effect: "none" };
-      if (event.spokenYes && returnState(situation) === "confirming" && situation.proposal === "in-draft") {
+    case "utterance":
+      if (!HEARING.includes(state)) return STAY(state);
+      if (event.spokenYes && state === "confirming" && situation.proposal === "in-draft") {
         return situation.canSend ? { next: "sending", effect: "send" } : { next: "speaking", effect: "say-tap-send" };
       }
       return { next: "thinking", effect: "ask-aux" };
   }
 }
-function returnState(situation) {
-  if (situation.beforeListening === "failed") return "ready";
-  if (situation.beforeListening === "speaking") return situation.proposal === "none" ? "ready" : "confirming";
-  return situation.beforeListening;
+function afterSpeech(situation) {
+  if (situation.proposal !== "none") return "confirming";
+  return situation.agentRunning ? "waiting-for-agent" : "listening";
 }
 function auxAnswered(situation, action, placement) {
   switch (action) {
@@ -1039,23 +1047,20 @@ function auxAnswered(situation, action, placement) {
       return situation.canSend ? { next: "sending", effect: "propose-and-send" } : { next: "speaking", effect: "propose-tap-send" };
   }
 }
-function talkTapped(situation) {
-  switch (situation.state) {
-    case "speaking":
-    case "ready":
-    case "waiting-for-agent":
-    case "failed":
-      return { next: "listening", effect: "listen" };
-    case "confirming":
-      return situation.proposal === "kept-out" ? { next: "confirming", effect: "write-kept-proposal" } : { next: "listening", effect: "listen" };
-    case "listening":
-      return { next: "listening", effect: "finish-listening" };
-    default:
-      return STAY(situation.state);
-  }
-}
-function micWanted(state, handsFree) {
-  return state === "listening" || handsFree && state === "speaking";
+var MIC_OPEN = {
+  off: () => false,
+  listening: () => true,
+  "waiting-for-agent": () => true,
+  briefing: () => true,
+  speaking: (duplex) => duplex === "barge-in",
+  thinking: () => true,
+  confirming: () => true,
+  sending: () => false,
+  paused: () => false,
+  failed: () => true
+};
+function micWanted(state, duplex, micBroken) {
+  return !micBroken && MIC_OPEN[state](duplex);
 }
 var SPOKEN_YES_PHRASES = ["\u53D1\u9001", "\u53D1\u5427", "\u786E\u8BA4", "send", "send it", "yes send"];
 function spokenPhrase(text) {
@@ -1384,54 +1389,38 @@ function sameSource(left, right) {
   return left.kind === "message" ? right.kind === "message" && left.messageId === right.messageId : right.kind === left.kind;
 }
 
-// src/composerVoice.ts
-function dictationOffered(config) {
-  return chooseDictationRoute(config).kind !== "unconfigured";
-}
-function dictationLabel(state, config) {
-  return voiceCaptureLabel(state, { streaming: chooseDictationRoute(config).kind === "live" });
-}
-function dictationEnabled(state, context) {
-  return context.sessionId !== void 0 && state.kind !== "transcribing";
-}
-function dictationStatus(state) {
-  if (state.kind === "idle") return void 0;
-  if (state.kind === "error") return { text: state.message, severity: "problem" };
-  if (state.kind === "unavailable") return { text: state.reason, severity: "problem" };
-  if (state.kind === "denied") return { text: "Microphone permission refused", severity: "problem" };
-  if (state.kind === "transcribing") return { text: "Transcribing\u2026", severity: "info" };
-  return { text: "Listening\u2026", severity: "info" };
-}
-
 // src/conversation.ts
+var ASSISTANT_LABEL = "pi";
 var CONVERSATION_SOURCE = { kind: "conversation" };
 var MAX_STATUS_CHARS = 60;
 var SPOKEN = {
   zh: {
     runEnded: { stopped: "\u8FD9\u6B21\u8FD0\u884C\u88AB\u505C\u6B62\u4E86\u3002", interrupted: "\u8FD9\u6B21\u8FD0\u884C\u88AB\u6253\u65AD\u4E86\u3002", unknown: "\u4E0D\u77E5\u9053\u8FD9\u6B21\u8FD0\u884C\u662F\u600E\u4E48\u7ED3\u675F\u7684\u3002" },
-    draftKept: "\u4F60\u7684\u8349\u7A3F\u91CC\u5DF2\u6709\u5185\u5BB9\uFF0C\u70B9 Voice \u66FF\u6362\u3002",
-    notSent: "\u6240\u4EE5\u6CA1\u6709\u53D1\u9001\u3002",
+    draftKept: "\u4F60\u7684\u8349\u7A3F\u91CC\u6709\u4F60\u81EA\u5DF1\u5199\u7684\u5185\u5BB9\uFF0C\u6211\u5C31\u6CA1\u52A8\u5B83\u3002",
+    notSent: "\u6240\u4EE5\u6211\u6CA1\u6709\u53D1\u9001\u3002",
     sent: "\u5DF2\u53D1\u9001\u3002",
     tapSend: "\u70B9\u53D1\u9001\u6309\u94AE\u53D1\u9001\u3002"
   },
   en: {
     runEnded: { stopped: "The run was stopped.", interrupted: "The run was interrupted.", unknown: "Could not tell how the run ended." },
-    draftKept: "Your draft already has text; tap Voice to replace it.",
-    notSent: "So nothing was sent.",
+    draftKept: "Your draft has your own text, so I left it as it is.",
+    notSent: "So I sent nothing.",
     sent: "Sent.",
     tapSend: "Tap Send to send it."
   }
 };
+var QUICK_CLOSE_MS = 3e3;
 function problem(text) {
   return { text, severity: "problem" };
 }
 function info(text) {
   return { text, severity: "info" };
 }
-var NO_GRANT_LINE = problem("Conversation needs a model granted to Voice in config");
+var NO_GRANT_LINE = problem("Conversation needs a model granted in config (plugins.voice.models)");
 var NO_CWD_LINE = problem("Cannot read this session's reply here");
-var NOTHING_LINE = info("No reply to report yet; tap Talk to speak");
-var RESUMED_LINE = info("Resumed; tap Talk");
+var NOTHING_LINE = info("Nothing to report yet; listening");
+var RESUMED_LINE = info("Resumed; listening");
+var CLOSED_LINE = problem("Could not hear you: the speech service keeps closing the connection");
 var SEND_REFUSALS = {
   left: problem("You left this session; nothing was sent"),
   empty: problem("The draft is empty; nothing was sent"),
@@ -1439,11 +1428,11 @@ var SEND_REFUSALS = {
 };
 var NOT_SENT_LINE = problem("The message was not sent");
 var REFUSALS = {
-  "not-granted": (model) => `The model ${model} is not granted to Voice in config`,
+  "not-granted": (model) => `The model ${model} is not granted in config (plugins.voice.models)`,
   "unknown-model": (model) => `This machine does not know the model ${model}`,
   "no-auth": (model) => `The model ${model} has no login or key on this machine`,
   "not-ready": () => "This machine is still starting; try again",
-  busy: () => "The model is busy with another Voice request; try again"
+  busy: () => "The model is busy with another request; try again"
 };
 var TRANSCRIPT_LINES = {
   "not-ready": problem("This machine is still starting; try again"),
@@ -1452,34 +1441,39 @@ var TRANSCRIPT_LINES = {
 };
 var NOTHING_SAID_LINE = problem("The model's answer had nothing to say or do");
 var IGNORED_REASONS = {
-  "bad-arguments": "its arguments were not usable",
-  repeated: "it was called more than once in one answer",
-  "send-before-draft": "it came before the draft it would send was written",
-  "not-offered": "Voice did not offer it in this send mode",
-  "unreadable-arguments": "its arguments could not be read"
+  "bad-arguments": "the request was not usable",
+  repeated: "it was asked twice in one answer",
+  "send-before-draft": "it came before the draft it would send",
+  "not-offered": "this send mode does not offer it",
+  "unreadable-arguments": "the request could not be read"
 };
-var KEPT_OUT_NOT_SENT = "send_draft: not sent, because the draft holds text you typed.";
+var IGNORED_SUBJECTS = {
+  set_draft: "Draft not written",
+  send_draft: "Draft not sent"
+};
+var KEPT_OUT_NOT_SENT = "Draft not sent: the draft holds text you typed.";
 var TOOL_OUTCOMES = {
   written: "set_draft: the draft was written.",
-  keptOut: "set_draft: your draft was not written, because the composer holds the owner's own text; Voice told them to tap Voice to replace it with yours.",
+  keptOut: "set_draft: your draft was not written, because the composer holds the owner's own text; they were told, and can put yours in themselves.",
   keptOutNotSent: "send_draft: nothing was sent, because the draft holds the owner's own text.",
-  keptWritten: "The owner tapped Voice, and your draft was written.",
-  noSend: "Nothing was sent: Voice cannot press Send here; the owner was told to tap Send.",
-  sent: (text) => `Sent to the agent: ${text}`,
+  keptWritten: "The owner put your draft into the composer.",
+  noSend: "Nothing was sent: Send cannot be pressed from here; the owner was told to tap Send.",
+  sent: (text) => `Sent as the owner's message: ${text}`,
   refused: (line) => `Send refused: ${line.text}.`,
-  ignored: (line) => `Tool call ignored: ${line}`
+  ignored: (tool, line) => `Tool call ignored (${tool}): ${line}`
 };
 function field(value, key) {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
 }
-function ignoredLines(answer) {
+function ignoredCalls(answer) {
   const ignored = field(answer, "ignored");
   if (!Array.isArray(ignored)) return [];
   return ignored.map((entry) => {
-    const tool = field(entry, "tool");
+    const rawTool = field(entry, "tool");
+    const tool = typeof rawTool === "string" ? rawTool : "a tool";
     const reason = field(entry, "reason");
     const why = typeof reason === "string" ? IGNORED_REASONS[reason] ?? reason : "no reason given";
-    return `${typeof tool === "string" ? tool : "a tool"}: ${why}.`;
+    return { tool, line: `${IGNORED_SUBJECTS[tool] ?? "Not done"}: ${why}.` };
   });
 }
 function auxAction(draft, send) {
@@ -1527,7 +1521,7 @@ function modelReadiness(answer) {
   }
   const message = field(answer, "message");
   if (kind === "misconfigured" && typeof message === "string") return { line: problem(message), blocksStart: true, autoSend: void 0 };
-  return { line: problem("The machine's answer about Voice's model was not understood"), blocksStart: false, autoSend: void 0 };
+  return { line: problem("The machine's answer about the conversation model was not understood"), blocksStart: false, autoSend: void 0 };
 }
 function scopeKey(scope) {
   return JSON.stringify([scope.machineId, scope.sessionId]);
@@ -1536,6 +1530,18 @@ function composerScope(composer) {
   const { machineId, sessionId } = composer;
   return machineId === void 0 || sessionId === void 0 ? void 0 : { machineId, sessionId };
 }
+var PRESENTATION_WORDS = {
+  off: "Listening\u2026",
+  listening: "Listening\u2026",
+  "waiting-for-agent": "Listening\u2026",
+  briefing: "Thinking\u2026",
+  speaking: "Speaking\u2026",
+  thinking: "Thinking\u2026",
+  confirming: "Listening\u2026",
+  sending: "Sending\u2026",
+  paused: "Paused\u2026",
+  failed: "Listening\u2026"
+};
 function excerpt(text) {
   return text.length > MAX_STATUS_CHARS ? `${text.slice(0, MAX_STATUS_CHARS)}\u2026` : text;
 }
@@ -1543,13 +1549,8 @@ function pageVisible() {
   return typeof document === "undefined" || document.visibilityState === "visible";
 }
 function createConversation(context, deps) {
-  const { svg } = context;
   let active;
   const runs = /* @__PURE__ */ new Set();
-  const icons = {
-    talk: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0"></path><path d="M12 18v3"></path></svg>`,
-    stop: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`
-  };
   function describeError(error) {
     return context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error));
   }
@@ -1568,41 +1569,37 @@ function createConversation(context, deps) {
   function step(c, event, payload = {}) {
     if (active !== c) return;
     const before = c.situation.state;
-    const { next, effect } = conversationStep({ ...c.situation, agentRunning: agentRunning(c.scope), canSend: c.composer.send !== void 0, handsFree: deps.handsFree() }, event);
+    const { next, effect } = conversationStep({ ...c.situation, agentRunning: agentRunning(c.scope), canSend: c.composer.send !== void 0, duplex: deps.duplex() }, event);
     if (next === before && effect === "none") {
       syncMic(c);
       return;
     }
     c.note = void 0;
     if (next !== "failed") c.failure = void 0;
-    c.situation = { ...c.situation, state: next, beforeListening: next === "listening" && before !== "listening" ? before : c.situation.beforeListening };
+    c.situation = { ...c.situation, state: next };
     executors[effect](c, payload);
     syncMic(c);
     deps.redraw();
   }
   function stopSpeech(c) {
     c.speechGeneration += 1;
-    c.speech = void 0;
     if (deps.player.isReading(c.scope, CONVERSATION_SOURCE)) deps.player.voiceTapped();
   }
   function speak(c, text) {
     c.speechGeneration += 1;
     const generation = c.speechGeneration;
     if (text.trim() === "") {
-      c.speech = void 0;
       queueMicrotask(() => {
         if (active === c && generation === c.speechGeneration) step(c, { kind: "playback-done" });
       });
       return;
     }
-    c.speech = text;
     deps.player.read({
       scope: c.scope,
       source: CONVERSATION_SOURCE,
       words: () => Promise.resolve({ kind: "speak", text }),
       onEnd: (end) => {
         if (active !== c || generation !== c.speechGeneration) return;
-        c.speech = void 0;
         if (end.kind === "failed") step(c, { kind: "step-failed" }, { line: problem(end.line.text) });
         else step(c, { kind: "playback-done" });
       }
@@ -1631,26 +1628,30 @@ function createConversation(context, deps) {
     }
     const controller = new AbortController();
     c.aux = controller;
+    const outcomes = [...c.outcomesInFlight, ...c.toolOutcomes];
     const input = {
       sessionId: c.scope.sessionId,
       cwd: c.cwd,
       turns: c.turns.slice(c.sinceReply).map((turn) => ({ role: turn.role, text: turn.text })),
       draft: c.composer.draft,
-      ...utterance === void 0 ? {} : { utterance, sendMode: deps.sendMode(), toolOutcomes: c.toolOutcomes }
+      ...utterance === void 0 ? {} : { utterance, sendMode: deps.sendMode(), toolOutcomes: outcomes }
     };
+    c.outcomesInFlight = utterance === void 0 ? [] : outcomes;
     c.toolOutcomes = [];
     call(operation, input).then((answer) => {
       if (controller.signal.aborted) return;
       c.aux = void 0;
-      for (const line of ignoredLines(answer)) {
+      c.outcomesInFlight = [];
+      for (const { tool, line } of ignoredCalls(answer)) {
         c.log.push({ kind: "ignored", text: line });
-        c.toolOutcomes.push(TOOL_OUTCOMES.ignored(line));
+        c.toolOutcomes.push(TOOL_OUTCOMES.ignored(tool, line));
       }
       const { event, payload } = answerEvent(answer, () => proposalPlacement(c.composer.draft, c.lastWritten));
       step(c, event, payload);
     }, (error) => {
       if (controller.signal.aborted) return;
       c.aux = void 0;
+      c.outcomesInFlight = [];
       step(c, { kind: "step-failed" }, { line: problem(`Conversation failed: ${describeError(error)}`) });
     });
   }
@@ -1725,14 +1726,8 @@ function createConversation(context, deps) {
       c.toolOutcomes.push(TOOL_OUTCOMES.keptOutNotSent);
       speak(c, spokenWith(payload, SPOKEN[language(c)].draftKept, SPOKEN[language(c)].notSent));
     },
-    listen: (c) => {
-      stopSpeech(c);
-      c.liveText = "";
-    },
-    "finish-listening": (c) => {
-      void c.listener?.toggle(deps.dictation.config());
-    },
     "ask-aux": (c, payload) => {
+      stopSpeech(c);
       const utterance = payload.utterance ?? "";
       askAux(c, "conversation.turn", utterance);
       addTurn(c, { role: "owner", text: utterance });
@@ -1758,7 +1753,7 @@ function createConversation(context, deps) {
       c.proposal = void 0;
       c.situation = { ...c.situation, proposal: "none" };
       speak(c, spokenWith(payload, SPOKEN[language(c)].sent));
-      c.note = info(`Sent to the agent: ${excerpt(sent)}`);
+      c.note = info(`Sent: ${excerpt(sent)}`);
     },
     "say-tap-send": (c, payload) => {
       addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
@@ -1773,6 +1768,7 @@ function createConversation(context, deps) {
       c.aux?.abort();
     },
     "say-resumed": (c) => {
+      c.micBroken = false;
       c.note = RESUMED_LINE;
     },
     end: (c) => {
@@ -1784,12 +1780,14 @@ function createConversation(context, deps) {
     "report-failure": (c, payload) => {
       stopSpeech(c);
       c.aux?.abort();
+      c.outcomesInFlight = [];
+      if (payload.micFailed === true) c.micBroken = true;
       c.failure = payload.line ?? problem("Conversation stopped");
     },
     none: () => void 0
   };
   function syncMic(c) {
-    const wanted = active === c && micWanted(c.situation.state, deps.handsFree());
+    const wanted = active === c && micWanted(c.situation.state, deps.duplex(), c.micBroken);
     if (wanted && c.listener === void 0) openMic(c);
     else if (!wanted && c.listener !== void 0) closeMic(c);
   }
@@ -1797,69 +1795,66 @@ function createConversation(context, deps) {
     c.micGeneration += 1;
     const listener = c.listener;
     c.listener = void 0;
-    c.listenerState = { kind: "idle" };
-    listener?.cancel();
+    c.liveText = "";
+    listener?.stop();
+  }
+  function micFailed(c, line) {
+    closeMic(c);
+    step(c, { kind: "step-failed" }, { line, micFailed: true });
   }
   function openMic(c) {
     c.micGeneration += 1;
     const generation = c.micGeneration;
-    let heard = "";
-    const listener = deps.dictation.create({
-      onState: (state) => {
-        if (generation !== c.micGeneration) return;
-        c.listenerState = state;
-        if (state.kind === "idle") {
-          c.micGeneration += 1;
-          c.listener = void 0;
-          const words = heard.trim();
-          step(c, { kind: "utterance-final", heard: words !== "", spokenYes: isSpokenYes(words) }, { utterance: words });
-          return;
-        }
-        if (state.kind === "speaking") step(c, { kind: "voice-heard" });
-        const line = dictationStatus(state);
-        if (line?.severity === "problem") {
-          closeMic(c);
-          step(c, { kind: "step-failed" }, { line: problem(`Could not hear you: ${line.text}`) });
-          return;
-        }
+    const current = () => active === c && generation === c.micGeneration;
+    c.listenerOpenedAt = Date.now();
+    c.liveText = "";
+    c.listener = deps.listening.open({
+      onInterim: (text) => {
+        if (!current()) return;
+        c.liveText = text;
+        if (text !== "") step(c, { kind: "voice-heard" });
         deps.redraw();
       },
-      onTranscript: (text) => {
-        if (generation === c.micGeneration) heard = heard === "" ? text : `${heard} ${text}`;
+      onUtterance: (text) => {
+        if (!current()) return;
+        c.liveText = "";
+        step(c, { kind: "utterance", spokenYes: isSpokenYes(text) }, { utterance: text });
       },
-      onLiveTranscript: (text) => {
-        if (generation !== c.micGeneration) return;
-        heard = text;
-        c.liveText = text;
-        step(c, { kind: "voice-heard" });
+      onFailed: (message) => {
+        if (current()) micFailed(c, problem(`Could not hear you: ${message}`));
+      },
+      onEnded: () => {
+        if (!current()) return;
+        if (Date.now() - c.listenerOpenedAt < QUICK_CLOSE_MS) {
+          micFailed(c, CLOSED_LINE);
+          return;
+        }
+        closeMic(c);
+        syncMic(c);
         deps.redraw();
       }
     });
-    c.listener = listener;
-    void listener.toggle(deps.dictation.config());
   }
   function statusLine(c) {
     if (c.note !== void 0) return c.note;
+    const heard = c.listener !== void 0 && c.liveText !== "" ? info(`Listening\u2026 ${excerpt(c.liveText)}`) : void 0;
     switch (c.situation.state) {
       case "off":
         return info("Conversation ended");
-      case "ready":
-        return info("Conversation: tap Talk to speak");
-      case "waiting-for-agent":
-        return info("Conversation: waiting for the agent's reply");
-      case "briefing":
-        return info("Conversation: summarising the reply\u2026");
-      case "speaking":
-        return info(`Speaking: ${excerpt(c.speech ?? "")}`);
       case "listening":
-        return info(c.listenerState.kind === "transcribing" ? "Transcribing what you said\u2026" : `Listening\u2026 ${excerpt(c.liveText)}`.trimEnd());
+      case "waiting-for-agent":
+        return heard ?? info("Listening\u2026");
+      case "briefing":
       case "thinking":
-        return info("Conversation: thinking\u2026");
+        return heard ?? info("Thinking\u2026");
+      case "speaking":
+        return info("Speaking\u2026");
       case "confirming":
-        if (c.situation.proposal === "kept-out") return info("Your draft already has text: tap Voice to replace it with the proposal");
-        return c.composer.send === void 0 ? info("The draft is ready: edit it, tap Send to send it, or tap Talk to change it") : info('The draft is ready: tap Send, or tap Talk and say "send it" (\u53D1\u9001); tap Talk to change it');
+        if (heard !== void 0) return heard;
+        if (c.situation.proposal === "kept-out") return info("Your draft has your own text; Use pi's draft replaces it");
+        return c.composer.send === void 0 ? info("The draft is ready: edit it and tap Send") : info('The draft is ready: tap Send, or say "send it" (\u53D1\u9001)');
       case "sending":
-        return info("Sending the draft\u2026");
+        return info("Sending\u2026");
       case "paused":
         return info("Paused: the app went to the background");
       case "failed":
@@ -1867,10 +1862,8 @@ function createConversation(context, deps) {
     }
   }
   function presentationOf(c) {
-    if (c.situation.state === "listening") return { title: "Done talking", icon: icons.talk, pressed: true };
-    if (c.speech !== void 0) return { title: "Stop speaking", icon: icons.stop, pressed: false };
-    if (c.situation.state === "confirming" && c.situation.proposal === "kept-out") return { title: "Replace the draft", icon: icons.talk, pressed: false };
-    return { title: "Talk", icon: icons.talk, pressed: false };
+    const word = c.situation.state === "failed" && c.micBroken ? "Not listening." : PRESENTATION_WORDS[c.situation.state];
+    return { title: `${word} Tap to end the conversation.`, pressed: true };
   }
   const onVisibilityChange = () => {
     if (active !== void 0) step(active, { kind: pageVisible() ? "page-visible" : "page-hidden" });
@@ -1880,7 +1873,7 @@ function createConversation(context, deps) {
     return active !== void 0 && sameScope(active.scope, scope) ? active : void 0;
   }
   return {
-    offered: () => context.callOperation !== void 0 && context.ui !== void 0 && context.sessions !== void 0 && deps.dictation.offered(),
+    offered: () => context.callOperation !== void 0 && context.ui !== void 0 && context.sessions !== void 0 && deps.listening.unavailable() === void 0,
     isOn: (scope) => activeFor(scope) !== void 0,
     start: (composer, scope, cwd) => {
       deps.unlockSpeech();
@@ -1889,19 +1882,20 @@ function createConversation(context, deps) {
         scope,
         cwd,
         composer,
-        situation: { state: "off", beforeListening: "ready", proposal: "none", agentRunning: false, canSend: false, handsFree: false },
+        situation: { state: "off", proposal: "none", agentRunning: false, canSend: false, duplex: deps.duplex() },
         turns: [],
         log: [],
         sinceReply: 0,
         proposal: void 0,
         lastWritten: void 0,
         toolOutcomes: [],
+        outcomesInFlight: [],
         failure: void 0,
         note: void 0,
-        speech: void 0,
         speechGeneration: 0,
         listener: void 0,
-        listenerState: { kind: "idle" },
+        listenerOpenedAt: 0,
+        micBroken: false,
         liveText: "",
         micGeneration: 0,
         aux: void 0
@@ -1914,12 +1908,20 @@ function createConversation(context, deps) {
       if (c !== void 0) step(c, { kind: "stop" });
     },
     log: (scope) => activeFor(scope)?.log,
-    talk: (composer) => {
-      const c = activeFor(composerScope(composer));
-      if (c === void 0) return;
-      c.composer = composer;
-      deps.unlockSpeech();
-      step(c, { kind: "talk-tapped" });
+    stopSpeaking: (scope) => {
+      const c = activeFor(scope);
+      if (c !== void 0) step(c, { kind: "stop-speaking" });
+    },
+    useProposal: (scope) => {
+      const c = activeFor(scope);
+      if (c !== void 0) step(c, { kind: "use-proposal" });
+    },
+    duplexChanged: () => {
+      if (active !== void 0) syncMic(active);
+    },
+    controls: (scope) => {
+      const c = activeFor(scope);
+      return c === void 0 ? void 0 : { speaking: c.situation.state === "speaking", keptOut: c.situation.state === "confirming" && c.situation.proposal === "kept-out" };
     },
     noteComposer: (composer) => {
       const c = activeFor(composerScope(composer));
@@ -1966,11 +1968,11 @@ function defineVoicePageOpened() {
   });
 }
 var LOG_LABELS = {
-  owner: "You",
-  voice: "Voice",
-  "draft-written": "Draft written",
-  sent: "Sent to the agent",
-  ignored: "Tool call ignored"
+  owner: { who: "You", mark: void 0 },
+  voice: { who: ASSISTANT_LABEL, mark: void 0 },
+  "draft-written": { who: "You", mark: "Draft" },
+  sent: { who: "You", mark: "Sent" },
+  ignored: { who: ASSISTANT_LABEL, mark: "Not done" }
 };
 function renderVoicePage(html, ui, view, actions) {
   const button = (spec) => ui?.renderButton === void 0 ? html`<button type="button" class="own-button" ?disabled=${spec.disabled === true} @click=${spec.run}>${spec.label}</button>` : ui.renderButton(spec);
@@ -1998,7 +2000,9 @@ function renderVoicePage(html, ui, view, actions) {
       .pi-voice-page .entry .who { display: block; margin-bottom: 2px; color: var(--pi-muted); font-size: 0.85em; font-weight: 600; white-space: normal; }
       .pi-voice-page .entry.owner { background: var(--pi-msg-user-bg, var(--pi-selection-bg)); border-color: var(--pi-msg-user-border, var(--pi-accent-border)); }
       .pi-voice-page .entry.voice { background: var(--pi-msg-assistant-bg, var(--pi-surface)); border-color: var(--pi-msg-assistant-border, var(--pi-border)); }
-      .pi-voice-page .entry.draft-written, .pi-voice-page .entry.sent { background: var(--pi-msg-system-bg, var(--pi-purple-surface)); border-color: var(--pi-msg-system-border, var(--pi-purple-border)); }
+      .pi-voice-page .entry.draft-written, .pi-voice-page .entry.sent { background: var(--pi-msg-user-bg, var(--pi-selection-bg)); border-color: var(--pi-msg-user-border, var(--pi-accent-border)); border-style: dashed; }
+      .pi-voice-page .entry.sent { border-style: solid; }
+      .pi-voice-page .entry.ignored { color: var(--pi-muted); border-style: dashed; }
       @media (pointer: coarse) {
         .pi-voice-page .switch, .pi-voice-page .own-button, .pi-voice-page .option { min-height: 44px; }
       }
@@ -2022,44 +2026,37 @@ function renderVoicePage(html, ui, view, actions) {
               <label class="option"><input type="radio" name="pi-voice-send-mode" .checked=${view.sendMode.mode === "draft"} @change=${() => {
     actions.chooseSendMode("draft");
   }}><span>Draft</span>
-                <span class="note">Voice writes what you agree on into the draft; you send it with Send, or by saying "send it" (发送).</span></label>
+                <span class="note">${ASSISTANT_LABEL} writes what you agree on into the draft; you send it with Send, or by saying "send it" (发送).</span></label>
               <label class=${view.sendMode.autoSend === true ? "option" : "option disabled"}><input type="radio" name="pi-voice-send-mode" .checked=${view.sendMode.mode === "auto"} ?disabled=${view.sendMode.autoSend !== true} @change=${() => {
     actions.chooseSendMode("auto");
   }}><span>Auto send</span>
-                <span class="note">Voice may also send the draft when it judges you agreed, and says what it sent.${view.sendMode.autoSend === false ? " Needs a newer Voice on this machine." : ""} Changes apply from your next words.</span></label>
+                <span class="note">${ASSISTANT_LABEL} may also send the draft when it judges you agreed, and says what it sent.${view.sendMode.autoSend === false ? " Needs a newer version of this plugin on this machine." : ""} Changes apply from your next words.</span></label>
             </fieldset>
-            <div class="actions">${view.conversation.kind === "on" ? button({ label: "End conversation", run: actions.end }) : button({ label: "Start conversation", primary: true, disabled: !view.conversation.canStart, run: actions.start })}</div>
+            <fieldset>
+              <legend>While ${ASSISTANT_LABEL} speaks</legend>
+              <label class="option"><input type="radio" name="pi-voice-duplex" .checked=${view.duplex === "auto-pause"} @change=${() => {
+    actions.chooseDuplex("auto-pause");
+  }}><span>Pause listening</span>
+                <span class="note">The microphone pauses while ${ASSISTANT_LABEL} speaks and listens again when it stops.</span></label>
+              <label class="option"><input type="radio" name="pi-voice-duplex" .checked=${view.duplex === "barge-in"} @change=${() => {
+    actions.chooseDuplex("barge-in");
+  }}><span>Keep listening</span>
+                <span class="note">Speak to cut in: ${ASSISTANT_LABEL} stops at once and hears you. Works best with headphones.</span></label>
+            </fieldset>
+            <div class="actions">${view.conversation.kind === "on" ? html`${button({ label: "End conversation", run: actions.end })}${view.conversation.speaking ? button({ label: "Stop speaking", run: actions.stopSpeaking }) : null}${view.conversation.keptOut ? button({ label: `Use ${ASSISTANT_LABEL}'s draft`, run: actions.useProposal }) : null}` : button({ label: "Start conversation", primary: true, disabled: !view.conversation.canStart, run: actions.start })}</div>
             ${view.conversation.kind === "off" && view.conversation.why !== void 0 ? html`<p class="note">${view.conversation.why}</p>` : null}
             ${view.conversation.kind === "on" && view.conversation.state !== void 0 ? statusLine(view.conversation.state) : null}
-            <p class="note">A model reports each reply and talks it over with you; what you agree on becomes the draft. During a conversation the Voice button in the composer is Talk.</p>`}
+            <p class="note">${ASSISTANT_LABEL} tells you what it did when a reply ends and talks it over with you; what you agree on becomes the draft. While the conversation is on, the microphone listens all the time; the speaker button in the composer ends it.</p>`}
       </section>
       <section>
         <h2>Preview</h2>
-        ${view.log === void 0 || view.log.length === 0 ? html`<p class="line">Nothing said yet.</p>` : html`<ol class="entries">${view.log.map((entry) => html`<li class=${`entry ${entry.kind}`}><span class="who">${LOG_LABELS[entry.kind]}</span>${entry.text}</li>`)}</ol>`}
+        ${view.log === void 0 || view.log.length === 0 ? html`<p class="line">Nothing said yet.</p>` : html`<ol class="entries">${view.log.map((entry) => {
+    const label = LOG_LABELS[entry.kind];
+    return html`<li class=${`entry ${entry.kind}`}><span class="who">${label.mark === void 0 ? label.who : `${label.who} \xB7 ${label.mark}`}</span>${entry.text}</li>`;
+  })}</ol>`}
         <p class="note">Kept in this page only, until the conversation ends.</p>
       </section>
-      ${view.handsFree === void 0 ? null : html`<section>
-            <h2>Hands-free</h2>
-            <button type="button" class="switch" role="switch" aria-checked=${String(view.handsFree)} @click=${actions.toggleHandsFree}>
-              <span>Hands-free conversation</span><span>${view.handsFree ? "On" : "Off"}</span>
-            </button>
-            <p class="note">The microphone stays open while Voice speaks, so you can cut in by voice, and listens again after it; on this device only.</p>
-          </section>`}
     </div>`;
-}
-
-// src/lib/handsFree.ts
-var HANDS_FREE_PASSED_DEVICE_CLASSES = [];
-function deviceClass(device) {
-  const agent = device.userAgent;
-  if (/iPhone|iPad|iPod/u.test(agent)) return "ios";
-  if (/Macintosh/u.test(agent) && device.maxTouchPoints > 1) return "ios";
-  if (/Android/u.test(agent)) return "android";
-  if (/Windows|Macintosh|X11|Linux|CrOS/u.test(agent)) return "desktop";
-  return "unknown";
-}
-function handsFreeOffered(device) {
-  return HANDS_FREE_PASSED_DEVICE_CLASSES.includes(device);
 }
 
 // src/lib/azureTextToSpeech.ts
@@ -2184,7 +2181,7 @@ function createBrowserSpeechEngine(synthesis) {
 
 // src/readAloud.ts
 var READ_REPLIES_KEY = "pi-web-voice.read-replies";
-var HANDS_FREE_KEY = "pi-web-voice.hands-free";
+var DUPLEX_KEY = "pi-web-voice.duplex";
 var SEND_MODE_KEY = "pi-web-voice.send-mode";
 var REPLY_NOTICES = {
   "no-text": { text: "The last reply has no text to read", severity: "info" },
@@ -2238,11 +2235,22 @@ function storeSendMode(mode) {
   } catch {
   }
 }
+function storedDuplex() {
+  try {
+    return localStorage.getItem(DUPLEX_KEY) === "barge-in" ? "barge-in" : "auto-pause";
+  } catch {
+    return "auto-pause";
+  }
+}
+function storeDuplex(duplex) {
+  try {
+    if (duplex === "barge-in") localStorage.setItem(DUPLEX_KEY, "barge-in");
+    else localStorage.removeItem(DUPLEX_KEY);
+  } catch {
+  }
+}
 function readRepliesOn() {
   return switchOn(READ_REPLIES_KEY);
-}
-function handsFreeOfferedHere() {
-  return typeof navigator !== "undefined" && handsFreeOffered(deviceClass(navigator));
 }
 function pageVisible2() {
   return typeof document === "undefined" || document.visibilityState === "visible";
@@ -2284,9 +2292,9 @@ function createReadAloud(context, deps) {
       engine()?.unlock();
     },
     voiceLanguage: () => deps.settings().voice.startsWith("zh") ? "zh" : "en",
-    dictation: deps.dictation,
+    listening: deps.listening,
     sendMode,
-    handsFree: () => handsFreeOfferedHere() && switchOn(HANDS_FREE_KEY),
+    duplex: storedDuplex,
     boardStreaming: (scope) => context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.streaming,
     redraw: () => {
       redraw();
@@ -2448,7 +2456,7 @@ function createReadAloud(context, deps) {
     run: (composerContext) => {
       const scope = composerScope2(composerContext);
       if (conversation.isOn(scope)) {
-        conversation.talk(composerContext);
+        conversation.end(scope);
         return;
       }
       engine()?.unlock();
@@ -2489,21 +2497,23 @@ function createReadAloud(context, deps) {
   function askModel() {
     const call = context.callOperation;
     if (call === void 0) return;
-    model = { line: { text: "Checking which model Voice may use\u2026", severity: "info" }, blocksStart: false, autoSend: model?.autoSend };
+    model = { line: { text: "Checking which model the conversation may use\u2026", severity: "info" }, blocksStart: false, autoSend: model?.autoSend };
     call("conversation.status").then((answer) => {
       model = modelReadiness(answer);
     }, (error) => {
-      model = { line: { text: `Could not ask this machine which model Voice may use: ${describeError(error)}`, severity: "problem" }, blocksStart: false, autoSend: void 0 };
+      model = { line: { text: `Could not ask this machine which model the conversation may use: ${describeError(error)}`, severity: "problem" }, blocksStart: false, autoSend: void 0 };
     }).finally(redraw);
   }
   function describeError(error) {
     return context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error));
   }
   function pageConversation(scope) {
-    if (scope === void 0) return { kind: "unavailable", line: { text: "Open a session to talk it over with Voice.", severity: "info" } };
-    if (!deps.dictation.offered()) return { kind: "unavailable", line: { text: "Conversation listens through dictation, which is not configured for Voice (plugins.voice.settings.endpoint).", severity: "problem" } };
+    if (scope === void 0) return { kind: "unavailable", line: { text: "Open a session to start a conversation.", severity: "info" } };
+    const cannotListen = deps.listening.unavailable();
+    if (cannotListen !== void 0) return { kind: "unavailable", line: { text: cannotListen, severity: "problem" } };
     if (!conversation.offered()) return { kind: "unavailable", line: { text: "Conversation needs a newer PI WEB.", severity: "problem" } };
-    if (conversation.isOn(scope)) return { kind: "on", state: conversation.status(scope) };
+    const controls = conversation.controls(scope);
+    if (controls !== void 0) return { kind: "on", state: conversation.status(scope), ...controls };
     if (model?.blocksStart === true) return { kind: "off", canStart: false, why: void 0 };
     if (!sameScope(composerOnScreen === void 0 ? void 0 : composerScope2(composerOnScreen), scope)) {
       return { kind: "off", canStart: false, why: "Conversation writes into this session's composer; open its chat first." };
@@ -2537,9 +2547,9 @@ function createReadAloud(context, deps) {
         readReplies: context.sessions === void 0 ? void 0 : readRepliesOn(),
         model: conversationView.kind === "unavailable" ? void 0 : model?.line,
         sendMode: { mode: sendMode(), autoSend: model?.autoSend },
+        duplex: storedDuplex(),
         conversation: conversationView,
-        log: conversation.log(scope),
-        handsFree: conversationView.kind !== "unavailable" && handsFreeOfferedHere() ? switchOn(HANDS_FREE_KEY) : void 0
+        log: conversation.log(scope)
       };
       return renderVoicePage(html, context.ui, view, {
         opened: askModel,
@@ -2562,12 +2572,19 @@ function createReadAloud(context, deps) {
         end: () => {
           conversation.end(scope);
         },
+        stopSpeaking: () => {
+          conversation.stopSpeaking(scope);
+        },
+        useProposal: () => {
+          conversation.useProposal(scope);
+        },
         chooseSendMode: (mode) => {
           storeSendMode(mode);
           redraw();
         },
-        toggleHandsFree: () => {
-          storeSwitch(HANDS_FREE_KEY, !switchOn(HANDS_FREE_KEY));
+        chooseDuplex: (duplex) => {
+          storeDuplex(duplex);
+          conversation.duplexChanged();
           redraw();
         }
       });
@@ -2590,6 +2607,25 @@ function createReadAloud(context, deps) {
   };
 }
 
+// src/composerVoice.ts
+function dictationOffered(config) {
+  return chooseDictationRoute(config).kind !== "unconfigured";
+}
+function dictationLabel(state, config) {
+  return voiceCaptureLabel(state, { streaming: chooseDictationRoute(config).kind === "live" });
+}
+function dictationEnabled(state, context) {
+  return context.sessionId !== void 0 && state.kind !== "transcribing";
+}
+function dictationStatus(state) {
+  if (state.kind === "idle") return void 0;
+  if (state.kind === "error") return { text: state.message, severity: "problem" };
+  if (state.kind === "unavailable") return { text: state.reason, severity: "problem" };
+  if (state.kind === "denied") return { text: "Microphone permission refused", severity: "problem" };
+  if (state.kind === "transcribing") return { text: "Transcribing\u2026", severity: "info" };
+  return { text: "Listening\u2026", severity: "info" };
+}
+
 // src/pi-web-plugin.ts
 function composerScopeKey(composer) {
   return JSON.stringify([composer.machineId ?? null, composer.sessionId ?? null]);
@@ -2600,6 +2636,7 @@ var plugin = {
   activate: (context) => {
     let config = parseVoiceSettings(context.settings);
     let readAloudSettings = parseReadAloudSettings(context.settings);
+    let endSilenceMs2 = conversationEndSilenceMs(context.settings);
     const runs = /* @__PURE__ */ new Set();
     function runOf(composer) {
       const key = composerScopeKey(composer);
@@ -2608,27 +2645,55 @@ var plugin = {
     const unsubscribe = context.on?.("settings-changed", (event) => {
       config = parseVoiceSettings(event.settings);
       readAloudSettings = parseReadAloudSettings(event.settings);
+      endSilenceMs2 = conversationEndSilenceMs(event.settings);
     });
     const callOperation = context.callOperation ?? (() => Promise.reject(new Error("This host does not offer plugin requests.")));
     const requestToken = speechTokenRequester(callOperation);
+    function liveDictation(protocol, deps) {
+      return new LiveDictation({
+        requestToken: socketTokenRequester(callOperation, SPEECH_TOKEN_OPERATIONS[protocol]),
+        openSocket: (url, protocols2) => new WebSocket(url, [...protocols2]),
+        captureAudio: captureMicrophoneSamples,
+        newRequestId: () => crypto.randomUUID().replaceAll("-", ""),
+        ...deps
+      }, protocol);
+    }
     function createController(callbacks) {
       return new VoiceController({
         recorder: createBrowserVoiceRecorder(),
         requestToken,
-        createLiveDictation: (onText, onError, protocol) => new LiveDictation({
-          requestToken: socketTokenRequester(callOperation, SPEECH_TOKEN_OPERATIONS[protocol]),
-          openSocket: (url, protocols2) => new WebSocket(url, [...protocols2]),
-          captureAudio: captureMicrophoneSamples,
-          onText,
-          onError,
-          newRequestId: () => crypto.randomUUID().replaceAll("-", "")
-        }, protocol)
+        createLiveDictation: (onText, onError, protocol) => liveDictation(protocol, { onText, onError })
       }, callbacks);
+    }
+    function listeningUnavailable() {
+      const route = chooseDictationRoute(config);
+      if (route.kind === "live") return void 0;
+      if (route.kind === "refused") return `Conversation listens through live transcription: ${route.reason}`;
+      return "Conversation listens through live transcription; set plugins.voice.settings.endpoint and plugins.voice.settings.streaming.";
+    }
+    function openListening(callbacks) {
+      const route = chooseDictationRoute(config);
+      if (route.kind !== "live") {
+        queueMicrotask(() => {
+          callbacks.onFailed(listeningUnavailable() ?? "live transcription is not configured");
+        });
+        return { stop: () => void 0 };
+      }
+      const live = liveDictation(route.protocol, {
+        onText: callbacks.onInterim,
+        onError: callbacks.onFailed,
+        utterances: { endSilenceMs: endSilenceMs2, onUtterance: callbacks.onUtterance },
+        onEnded: callbacks.onEnded
+      });
+      void live.start(route.socketUrl);
+      return { stop: () => {
+        live.stop();
+      } };
     }
     const readAloud = createReadAloud(context, {
       settings: () => readAloudSettings,
       requestToken,
-      dictation: { offered: () => dictationOffered(config), config: () => config, create: createController }
+      listening: { unavailable: listeningUnavailable, open: openListening }
     });
     function startRun(composer) {
       const previous = runOf(composer);

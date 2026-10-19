@@ -1,13 +1,15 @@
 import type { ComposerRuntimeContext, PiWebPlugin, PluginSettings } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
 import { createBrowserVoiceRecorder } from "./lib/browserVoiceRecorder.js";
-import { LiveDictation } from "./lib/liveDictation.js";
+import { LiveDictation, type LiveDictationDeps } from "./lib/liveDictation.js";
 import { captureMicrophoneSamples } from "./lib/microphoneSamples.js";
 import { socketTokenRequester, speechTokenRequester } from "./lib/speechTokenRequest.js";
 import { SPEECH_TOKEN_OPERATIONS } from "./lib/speechSocketClients.js";
 import { VoiceController, type VoiceControllerCallbacks } from "./lib/voiceController.js";
 import { draftWithDictation } from "./lib/dictationDraft.js";
 import { isVoiceCaptureActive, type VoiceCaptureState } from "./lib/voiceCapture.js";
-import { parseReadAloudSettings, parseVoiceSettings } from "./voiceSettings.js";
+import { conversationEndSilenceMs, parseReadAloudSettings, parseVoiceSettings } from "./voiceSettings.js";
+import { chooseDictationRoute, type DictationRoute } from "./lib/dictationRoute.js";
+import type { ListeningCallbacks } from "./conversation.js";
 import { createReadAloud } from "./readAloud.js";
 import { dictationEnabled, dictationLabel, dictationOffered, dictationStatus } from "./composerVoice.js";
 import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
@@ -48,6 +50,7 @@ const plugin: PiWebPlugin = {
   activate: (context) => {
     let config: PiWebSpeechToTextConfig | undefined = parseVoiceSettings(context.settings);
     let readAloudSettings = parseReadAloudSettings(context.settings);
+    let endSilenceMs = conversationEndSilenceMs(context.settings);
     const runs = new Set<DictationRun>();
 
     function runOf(composer: ComposerRuntimeContext): DictationRun | undefined {
@@ -58,29 +61,57 @@ const plugin: PiWebPlugin = {
     const unsubscribe = context.on?.("settings-changed", (event: { settings: PluginSettings }) => {
       config = parseVoiceSettings(event.settings);
       readAloudSettings = parseReadAloudSettings(event.settings);
+      endSilenceMs = conversationEndSilenceMs(event.settings);
     });
     const callOperation = context.callOperation ?? (() => Promise.reject(new Error("This host does not offer plugin requests.")));
     const requestToken = speechTokenRequester(callOperation);
+
+    function liveDictation(protocol: Extract<DictationRoute, { kind: "live" }>["protocol"], deps: Pick<LiveDictationDeps, "onText" | "onError" | "utterances" | "onEnded">): LiveDictation {
+      return new LiveDictation({
+        requestToken: socketTokenRequester(callOperation, SPEECH_TOKEN_OPERATIONS[protocol]),
+        openSocket: (url, protocols) => new WebSocket(url, [...protocols]),
+        captureAudio: captureMicrophoneSamples,
+        newRequestId: () => crypto.randomUUID().replaceAll("-", ""),
+        ...deps,
+      }, protocol);
+    }
 
     function createController(callbacks: VoiceControllerCallbacks): VoiceController {
       return new VoiceController({
         recorder: createBrowserVoiceRecorder(),
         requestToken,
-        createLiveDictation: (onText, onError, protocol) => new LiveDictation({
-          requestToken: socketTokenRequester(callOperation, SPEECH_TOKEN_OPERATIONS[protocol]),
-          openSocket: (url, protocols) => new WebSocket(url, [...protocols]),
-          captureAudio: captureMicrophoneSamples,
-          onText,
-          onError,
-          newRequestId: () => crypto.randomUUID().replaceAll("-", ""),
-        }, protocol),
+        createLiveDictation: (onText, onError, protocol) => liveDictation(protocol, { onText, onError }),
       }, callbacks);
+    }
+
+    /** Conversation mode listens only through a live recogniser: every utterance must end by itself, with words to show as they come. */
+    function listeningUnavailable(): string | undefined {
+      const route = chooseDictationRoute(config);
+      if (route.kind === "live") return undefined;
+      if (route.kind === "refused") return `Conversation listens through live transcription: ${route.reason}`;
+      return "Conversation listens through live transcription; set plugins.voice.settings.endpoint and plugins.voice.settings.streaming.";
+    }
+
+    function openListening(callbacks: ListeningCallbacks): { readonly stop: () => void } {
+      const route = chooseDictationRoute(config);
+      if (route.kind !== "live") {
+        queueMicrotask(() => { callbacks.onFailed(listeningUnavailable() ?? "live transcription is not configured"); });
+        return { stop: () => undefined };
+      }
+      const live = liveDictation(route.protocol, {
+        onText: callbacks.onInterim,
+        onError: callbacks.onFailed,
+        utterances: { endSilenceMs, onUtterance: callbacks.onUtterance },
+        onEnded: callbacks.onEnded,
+      });
+      void live.start(route.socketUrl);
+      return { stop: () => { live.stop(); } };
     }
 
     const readAloud = createReadAloud(context, {
       settings: () => readAloudSettings,
       requestToken,
-      dictation: { offered: () => dictationOffered(config), config: () => config, create: createController },
+      listening: { unavailable: listeningUnavailable, open: openListening },
     });
 
     function startRun(composer: ComposerRuntimeContext): DictationRun {

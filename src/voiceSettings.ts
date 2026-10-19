@@ -86,9 +86,26 @@ export function parseConversationSettings(settings: PluginSettings | undefined):
   if (model !== undefined && (typeof model !== "string" || !model.includes("/"))) {
     return { kind: "invalid", message: "plugins.voice.settings.conversation.model must be provider/model-id." };
   }
+  if (record["endSilenceMs"] !== undefined && endSilenceMs(record["endSilenceMs"]) === undefined) {
+    return { kind: "invalid", message: `plugins.voice.settings.conversation.endSilenceMs must be a whole number of milliseconds from ${String(END_SILENCE_MS.min)} to ${String(END_SILENCE_MS.max)}.` };
+  }
   const allowed = CONVERSATION_REASONING.find((candidate) => candidate === reasoning);
   if (allowed === undefined) return { kind: "invalid", message: "plugins.voice.settings.conversation.reasoning must be off, minimal or low." };
   return { kind: "valid", configured: true, model, reasoning: allowed };
+}
+
+/** How long a conversation waits after the recogniser's settled phrase before the utterance counts as finished: `conversation.endSilenceMs`. */
+export const END_SILENCE_MS: { readonly default: number; readonly min: number; readonly max: number } = { default: 1200, min: 400, max: 5000 };
+
+function endSilenceMs(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= END_SILENCE_MS.min && value <= END_SILENCE_MS.max ? value : undefined;
+}
+
+/** The page's `conversation.endSilenceMs`; a value out of bounds is refused on the card (and Start waits), so the page keeps the default. */
+export function conversationEndSilenceMs(settings: PluginSettings | undefined): number {
+  const conversation = settings?.["conversation"];
+  const value = typeof conversation === "object" && conversation !== null ? Reflect.get(conversation, "endSilenceMs") : undefined;
+  return endSilenceMs(value) ?? END_SILENCE_MS.default;
 }
 
 /** `settings.streaming`, read by both halves; a block without a known protocol is no block. */

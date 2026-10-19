@@ -1,22 +1,20 @@
 import type { ComposerRuntimeContext, ComposerStatusLine, ContributionPresentation, PluginActivationContext, SessionRunOutcome } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
-import { conversationStep, isSpokenYes, micWanted, proposalPlacement, type AuxAction, type ConversationEffect, type ConversationEvent, type ConversationSituation, type ProposalPlace, type SendMode } from "./lib/conversationStep.js";
+import { conversationStep, isSpokenYes, micWanted, proposalPlacement, type AuxAction, type ConversationEffect, type ConversationEvent, type ConversationSituation, type ConversationState, type Duplex, type ProposalPlace, type SendMode } from "./lib/conversationStep.js";
 import { sameScope, type ReadAloudPlayer, type ReadingSource, type SpeechScope } from "./lib/readAloudPlayer.js";
 import { runFailedSentence, speechLanguage, type SpeechLanguage } from "./lib/speakableText.js";
-import type { VoiceController, VoiceControllerCallbacks } from "./lib/voiceController.js";
-import type { VoiceCaptureState } from "./lib/voiceCapture.js";
-import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
-import { dictationStatus } from "./composerVoice.js";
 import type { ConversationTurn } from "./server/conversation.js";
 
 /**
- * Conversation mode, the page half: the auxiliary model reports the reply
- * that ended, the reader talks back with Talk (the Voice control), and the
- * model writes an instruction they agree on into the composer draft through
- * its `set_draft` tool, visible and editable. The reader sends it with Send,
- * or by saying a fixed yes-phrase after Talk; in Auto send the model may also
- * call `send_draft`. Either way the plugin presses Send for the draft on
+ * Conversation mode, the page half. While it is on, the microphone streams to
+ * the configured live recogniser and every utterance (a settled phrase, then
+ * silence) is the reader's turn; there is no Talk. The auxiliary model speaks
+ * as the assistant itself ("pi"): it reports the reply that ended, talks it
+ * over, and writes an instruction the reader agrees on into the composer
+ * draft through its `set_draft` tool, visible and editable. The reader sends
+ * it with Send, or by saying a fixed yes-phrase; in Auto send the model may
+ * also call `send_draft`. Either way the plugin presses Send for the draft on
  * screen (the composer's `send()`), and the host marks the message as sent
- * with Voice. The model's text is only spoken.
+ * with this plugin. The model's text is only spoken.
  *
  * One conversation per page, for the session on screen. Its turns and what it
  * wrote or sent (the Voice page's preview) live only in this page while the
@@ -25,11 +23,29 @@ import type { ConversationTurn } from "./server/conversation.js";
  * effect has one executor here.
  */
 
-/** One entry of the Voice page's preview: what was said, and what Voice wrote into the draft or sent. */
+/** Who the conversation's own words belong to, wherever they are shown: the assistant itself, one persona. */
+export const ASSISTANT_LABEL = "pi";
+
+/**
+ * One entry of the Voice page's preview: the reader's words (`owner`), the
+ * assistant's (`voice`), an instruction written into the draft or sent (both
+ * the reader's own message), and a tool call that was not acted on.
+ */
 export interface ConversationLogEntry {
-  /** `ignored`: a tool call of the model's that Voice did not act on, and why. */
   readonly kind: "owner" | "voice" | "draft-written" | "sent" | "ignored";
   readonly text: string;
+}
+
+/** What the live recogniser tells a conversation; listening.open in the deps. */
+export interface ListeningCallbacks {
+  /** Words of the utterance still forming (empty once it ended). */
+  readonly onInterim: (text: string) => void;
+  /** An utterance ended: a settled phrase followed by silence. */
+  readonly onUtterance: (text: string) => void;
+  /** The microphone, the token or the socket failed. */
+  readonly onFailed: (message: string) => void;
+  /** The service ended the socket while it was wanted; it can be opened again. */
+  readonly onEnded: () => void;
 }
 
 export interface Conversation {
@@ -40,8 +56,14 @@ export interface Conversation {
   end(scope: SpeechScope | undefined): void;
   /** The preview of the conversation on this session, oldest first; undefined when none is on. */
   log(scope: SpeechScope | undefined): readonly ConversationLogEntry[] | undefined;
-  /** The Voice control while the mode is on. */
-  talk(composer: ComposerRuntimeContext): void;
+  /** "Stop speaking" on the Voice page; listening resumes by itself. */
+  stopSpeaking(scope: SpeechScope | undefined): void;
+  /** "Use pi's draft" on the Voice page: a proposal kept out of the reader's own draft replaces it. */
+  useProposal(scope: SpeechScope | undefined): void;
+  /** This device's duplex changed: the microphone opens or closes for it now. */
+  duplexChanged(): void;
+  /** What the Voice page offers besides End: Stop speaking while it speaks, Use pi's draft while a proposal is kept out. */
+  controls(scope: SpeechScope | undefined): { readonly speaking: boolean; readonly keptOut: boolean } | undefined;
   /** Keep the newest composer context for the conversation's session (its draft, its write paths). */
   noteComposer(composer: ComposerRuntimeContext): void;
   presentation(scope: SpeechScope | undefined): ContributionPresentation | undefined;
@@ -58,15 +80,16 @@ export interface ConversationDeps {
   readonly unlockSpeech: () => void;
   /** The configured voice's language, for fixed lines before anyone has spoken. */
   readonly voiceLanguage: () => SpeechLanguage;
-  readonly dictation: {
-    readonly offered: () => boolean;
-    readonly config: () => PiWebSpeechToTextConfig | undefined;
-    readonly create: (callbacks: VoiceControllerCallbacks) => VoiceController;
+  readonly listening: {
+    /** Why this page cannot listen continuously (no live recogniser configured); undefined when it can. */
+    readonly unavailable: () => string | undefined;
+    /** Open the microphone and the live recogniser; `stop` releases both and reports nothing more. */
+    readonly open: (callbacks: ListeningCallbacks) => { readonly stop: () => void };
   };
   /** This device's send mode where the machine offers it; read for each turn. */
   readonly sendMode: () => SendMode;
-  /** Hands-free on this device (offered for its device class and switched on). */
-  readonly handsFree: () => boolean;
+  /** This device's duplex; read each time the microphone may open or close. */
+  readonly duplex: () => Duplex;
   /** Whether a run of this session is going by the fleet board, when the page has heard; undefined when not known. */
   readonly boardStreaming: (scope: SpeechScope) => boolean | undefined;
   readonly redraw: () => void;
@@ -89,13 +112,17 @@ interface ActiveConversation {
   lastWritten: string | undefined;
   /** What came of the last answer's tool calls (and a send since), told to the model with the next turn. */
   toolOutcomes: string[];
+  /** The outcomes the model call on its way carries; told again if a newer turn supersedes it. */
+  outcomesInFlight: string[];
   failure: ComposerStatusLine | undefined;
-  /** A one-step status note ("Resumed; tap Talk"). */
+  /** A one-step status note ("Resumed; listening"). */
   note: ComposerStatusLine | undefined;
-  speech: string | undefined;
   speechGeneration: number;
-  listener: VoiceController | undefined;
-  listenerState: VoiceCaptureState;
+  listener: { readonly stop: () => void } | undefined;
+  /** When the microphone last opened, to tell a service that keeps closing at once from one that ends a long session. */
+  listenerOpenedAt: number;
+  /** The microphone itself failed: it stays closed until the conversation starts again or the page comes back. */
+  micBroken: boolean;
   liveText: string;
   micGeneration: number;
   aux: AbortController | undefined;
@@ -110,12 +137,14 @@ interface StepPayload {
   readonly line?: ComposerStatusLine;
   /** The draft the composer was asked to send. */
   readonly sent?: string;
+  /** The failure is the microphone's own (or its token or socket): it stays closed. */
+  readonly micFailed?: boolean;
 }
 
 const CONVERSATION_SOURCE: ReadingSource = { kind: "conversation" };
 const MAX_STATUS_CHARS = 60;
 
-/** Lines Voice says itself, without the model. */
+/** Lines the conversation says itself, without the model; the same one persona (never this plugin's name, never "the agent"). */
 const SPOKEN: Readonly<Record<SpeechLanguage, {
   runEnded: Readonly<Record<"stopped" | "interrupted" | "unknown", string>>;
   draftKept: string;
@@ -125,19 +154,22 @@ const SPOKEN: Readonly<Record<SpeechLanguage, {
 }>> = {
   zh: {
     runEnded: { stopped: "这次运行被停止了。", interrupted: "这次运行被打断了。", unknown: "不知道这次运行是怎么结束的。" },
-    draftKept: "你的草稿里已有内容，点 Voice 替换。",
-    notSent: "所以没有发送。",
+    draftKept: "你的草稿里有你自己写的内容，我就没动它。",
+    notSent: "所以我没有发送。",
     sent: "已发送。",
     tapSend: "点发送按钮发送。",
   },
   en: {
     runEnded: { stopped: "The run was stopped.", interrupted: "The run was interrupted.", unknown: "Could not tell how the run ended." },
-    draftKept: "Your draft already has text; tap Voice to replace it.",
-    notSent: "So nothing was sent.",
+    draftKept: "Your draft has your own text, so I left it as it is.",
+    notSent: "So I sent nothing.",
     sent: "Sent.",
     tapSend: "Tap Send to send it.",
   },
 };
+
+/** A service that closes the socket this soon after it opened is refusing, not ending a long session: reopening would only loop. */
+const QUICK_CLOSE_MS = 3000;
 
 function problem(text: string): ComposerStatusLine {
   return { text, severity: "problem" };
@@ -147,10 +179,11 @@ function info(text: string): ComposerStatusLine {
   return { text, severity: "info" };
 }
 
-const NO_GRANT_LINE = problem("Conversation needs a model granted to Voice in config");
+const NO_GRANT_LINE = problem("Conversation needs a model granted in config (plugins.voice.models)");
 const NO_CWD_LINE = problem("Cannot read this session's reply here");
-const NOTHING_LINE = info("No reply to report yet; tap Talk to speak");
-const RESUMED_LINE = info("Resumed; tap Talk");
+const NOTHING_LINE = info("Nothing to report yet; listening");
+const RESUMED_LINE = info("Resumed; listening");
+const CLOSED_LINE = problem("Could not hear you: the speech service keeps closing the connection");
 
 /** What the composer's `send()` answered, when it did not send; a value newer than this plugin is "not sent". */
 const SEND_REFUSALS: Readonly<Record<string, ComposerStatusLine>> = {
@@ -161,11 +194,11 @@ const SEND_REFUSALS: Readonly<Record<string, ComposerStatusLine>> = {
 const NOT_SENT_LINE = problem("The message was not sent");
 
 const REFUSALS: Readonly<Record<string, (model: string) => string>> = {
-  "not-granted": (model) => `The model ${model} is not granted to Voice in config`,
+  "not-granted": (model) => `The model ${model} is not granted in config (plugins.voice.models)`,
   "unknown-model": (model) => `This machine does not know the model ${model}`,
   "no-auth": (model) => `The model ${model} has no login or key on this machine`,
   "not-ready": () => "This machine is still starting; try again",
-  busy: () => "The model is busy with another Voice request; try again",
+  busy: () => "The model is busy with another request; try again",
 };
 
 const TRANSCRIPT_LINES: Readonly<Record<string, ComposerStatusLine>> = {
@@ -178,40 +211,47 @@ const NOTHING_SAID_LINE = problem("The model's answer had nothing to say or do")
 
 /** Why a tool call was not acted on (server/conversation.ts `IgnoredToolCall`), as the preview says it; a newer reason is shown as it came. */
 const IGNORED_REASONS: Readonly<Record<string, string>> = {
-  "bad-arguments": "its arguments were not usable",
-  repeated: "it was called more than once in one answer",
-  "send-before-draft": "it came before the draft it would send was written",
-  "not-offered": "Voice did not offer it in this send mode",
-  "unreadable-arguments": "its arguments could not be read",
+  "bad-arguments": "the request was not usable",
+  repeated: "it was asked twice in one answer",
+  "send-before-draft": "it came before the draft it would send",
+  "not-offered": "this send mode does not offer it",
+  "unreadable-arguments": "the request could not be read",
 };
 
-const KEPT_OUT_NOT_SENT = "send_draft: not sent, because the draft holds text you typed.";
+/** What a tool call that was not acted on did not do, in the preview's words (no tool names there). */
+const IGNORED_SUBJECTS: Readonly<Record<string, string>> = {
+  set_draft: "Draft not written",
+  send_draft: "Draft not sent",
+};
 
-/** What Voice did with the model's last answer, as the next turn's context tells the model (server/conversation.ts `toolOutcomes`). */
+const KEPT_OUT_NOT_SENT = "Draft not sent: the draft holds text you typed.";
+
+/** What came of the model's last answer, as the next turn's context tells the model (server/conversation.ts `toolOutcomes`). */
 const TOOL_OUTCOMES = {
   written: "set_draft: the draft was written.",
-  keptOut: "set_draft: your draft was not written, because the composer holds the owner's own text; Voice told them to tap Voice to replace it with yours.",
+  keptOut: "set_draft: your draft was not written, because the composer holds the owner's own text; they were told, and can put yours in themselves.",
   keptOutNotSent: "send_draft: nothing was sent, because the draft holds the owner's own text.",
-  keptWritten: "The owner tapped Voice, and your draft was written.",
-  noSend: "Nothing was sent: Voice cannot press Send here; the owner was told to tap Send.",
-  sent: (text: string) => `Sent to the agent: ${text}`,
+  keptWritten: "The owner put your draft into the composer.",
+  noSend: "Nothing was sent: Send cannot be pressed from here; the owner was told to tap Send.",
+  sent: (text: string) => `Sent as the owner's message: ${text}`,
   refused: (line: ComposerStatusLine) => `Send refused: ${line.text}.`,
-  ignored: (line: string) => `Tool call ignored: ${line}`,
+  ignored: (tool: string, line: string) => `Tool call ignored (${tool}): ${line}`,
 };
 
 function field(value: unknown, key: string): unknown {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined;
 }
 
-/** The ignored tool calls of an answer, as preview lines. */
-function ignoredLines(answer: unknown): string[] {
+/** The ignored tool calls of an answer: the preview's line, and the tool it names for the model. */
+function ignoredCalls(answer: unknown): { readonly tool: string; readonly line: string }[] {
   const ignored = field(answer, "ignored");
   if (!Array.isArray(ignored)) return [];
   return ignored.map((entry: unknown) => {
-    const tool = field(entry, "tool");
+    const rawTool = field(entry, "tool");
+    const tool = typeof rawTool === "string" ? rawTool : "a tool";
     const reason = field(entry, "reason");
     const why = typeof reason === "string" ? IGNORED_REASONS[reason] ?? reason : "no reason given";
-    return `${typeof tool === "string" ? tool : "a tool"}: ${why}.`;
+    return { tool, line: `${IGNORED_SUBJECTS[tool] ?? "Not done"}: ${why}.` };
   });
 }
 
@@ -282,7 +322,7 @@ export function modelReadiness(answer: unknown): ModelReadiness {
   }
   const message = field(answer, "message");
   if (kind === "misconfigured" && typeof message === "string") return { line: problem(message), blocksStart: true, autoSend: undefined };
-  return { line: problem("The machine's answer about Voice's model was not understood"), blocksStart: false, autoSend: undefined };
+  return { line: problem("The machine's answer about the conversation model was not understood"), blocksStart: false, autoSend: undefined };
 }
 
 function scopeKey(scope: SpeechScope): string {
@@ -294,6 +334,20 @@ function composerScope(composer: Pick<ComposerRuntimeContext, "machineId" | "ses
   return machineId === undefined || sessionId === undefined ? undefined : { machineId, sessionId };
 }
 
+/** The word the Voice control's title starts with while the conversation is on. */
+const PRESENTATION_WORDS: Readonly<Record<ConversationState, string>> = {
+  off: "Listening…",
+  listening: "Listening…",
+  "waiting-for-agent": "Listening…",
+  briefing: "Thinking…",
+  speaking: "Speaking…",
+  thinking: "Thinking…",
+  confirming: "Listening…",
+  sending: "Sending…",
+  paused: "Paused…",
+  failed: "Listening…",
+};
+
 function excerpt(text: string): string {
   return text.length > MAX_STATUS_CHARS ? `${text.slice(0, MAX_STATUS_CHARS)}…` : text;
 }
@@ -303,14 +357,8 @@ function pageVisible(): boolean {
 }
 
 export function createConversation(context: PluginActivationContext, deps: ConversationDeps): Conversation {
-  const { svg } = context;
   let active: ActiveConversation | undefined;
   const runs = new Set<string>();
-
-  const icons = {
-    talk: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0"></path><path d="M12 18v3"></path></svg>`,
-    stop: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`,
-  };
 
   function describeError(error: unknown): string {
     return context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error));
@@ -335,14 +383,14 @@ export function createConversation(context: PluginActivationContext, deps: Conve
   function step(c: ActiveConversation, event: ConversationEvent, payload: StepPayload = {}): void {
     if (active !== c) return;
     const before = c.situation.state;
-    const { next, effect } = conversationStep({ ...c.situation, agentRunning: agentRunning(c.scope), canSend: c.composer.send !== undefined, handsFree: deps.handsFree() }, event);
+    const { next, effect } = conversationStep({ ...c.situation, agentRunning: agentRunning(c.scope), canSend: c.composer.send !== undefined, duplex: deps.duplex() }, event);
     if (next === before && effect === "none") {
       syncMic(c);
       return;
     }
     c.note = undefined;
     if (next !== "failed") c.failure = undefined;
-    c.situation = { ...c.situation, state: next, beforeListening: next === "listening" && before !== "listening" ? before : c.situation.beforeListening };
+    c.situation = { ...c.situation, state: next };
     executors[effect](c, payload);
     syncMic(c);
     deps.redraw();
@@ -350,7 +398,6 @@ export function createConversation(context: PluginActivationContext, deps: Conve
 
   function stopSpeech(c: ActiveConversation): void {
     c.speechGeneration += 1;
-    c.speech = undefined;
     if (deps.player.isReading(c.scope, CONVERSATION_SOURCE)) deps.player.voiceTapped();
   }
 
@@ -358,18 +405,15 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     c.speechGeneration += 1;
     const generation = c.speechGeneration;
     if (text.trim() === "") {
-      c.speech = undefined;
       queueMicrotask(() => { if (active === c && generation === c.speechGeneration) step(c, { kind: "playback-done" }); });
       return;
     }
-    c.speech = text;
     deps.player.read({
       scope: c.scope,
       source: CONVERSATION_SOURCE,
       words: () => Promise.resolve({ kind: "speak", text }),
       onEnd: (end) => {
         if (active !== c || generation !== c.speechGeneration) return;
-        c.speech = undefined;
         if (end.kind === "failed") step(c, { kind: "step-failed" }, { line: problem(end.line.text) });
         else step(c, { kind: "playback-done" });
       },
@@ -400,26 +444,31 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     }
     const controller = new AbortController();
     c.aux = controller;
+    // A turn that supersedes an answer still on its way tells the model what that answer's predecessor came to.
+    const outcomes = [...c.outcomesInFlight, ...c.toolOutcomes];
     const input = {
       sessionId: c.scope.sessionId,
       cwd: c.cwd,
       turns: c.turns.slice(c.sinceReply).map((turn) => ({ role: turn.role, text: turn.text })),
       draft: c.composer.draft,
-      ...(utterance === undefined ? {} : { utterance, sendMode: deps.sendMode(), toolOutcomes: c.toolOutcomes }),
+      ...(utterance === undefined ? {} : { utterance, sendMode: deps.sendMode(), toolOutcomes: outcomes }),
     };
+    c.outcomesInFlight = utterance === undefined ? [] : outcomes;
     c.toolOutcomes = [];
     call(operation, input).then((answer) => {
       if (controller.signal.aborted) return;
       c.aux = undefined;
-      for (const line of ignoredLines(answer)) {
+      c.outcomesInFlight = [];
+      for (const { tool, line } of ignoredCalls(answer)) {
         c.log.push({ kind: "ignored", text: line });
-        c.toolOutcomes.push(TOOL_OUTCOMES.ignored(line));
+        c.toolOutcomes.push(TOOL_OUTCOMES.ignored(tool, line));
       }
       const { event, payload } = answerEvent(answer, () => proposalPlacement(c.composer.draft, c.lastWritten));
       step(c, event, payload);
     }, (error: unknown) => {
       if (controller.signal.aborted) return;
       c.aux = undefined;
+      c.outcomesInFlight = [];
       step(c, { kind: "step-failed" }, { line: problem(`Conversation failed: ${describeError(error)}`) });
     });
   }
@@ -500,12 +549,8 @@ export function createConversation(context: PluginActivationContext, deps: Conve
       c.toolOutcomes.push(TOOL_OUTCOMES.keptOutNotSent);
       speak(c, spokenWith(payload, SPOKEN[language(c)].draftKept, SPOKEN[language(c)].notSent));
     },
-    listen: (c) => {
-      stopSpeech(c);
-      c.liveText = "";
-    },
-    "finish-listening": (c) => { void c.listener?.toggle(deps.dictation.config()); },
     "ask-aux": (c, payload) => {
+      stopSpeech(c);
       const utterance = payload.utterance ?? "";
       askAux(c, "conversation.turn", utterance);
       addTurn(c, { role: "owner", text: utterance });
@@ -531,7 +576,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
       c.proposal = undefined;
       c.situation = { ...c.situation, proposal: "none" };
       speak(c, spokenWith(payload, SPOKEN[language(c)].sent));
-      c.note = info(`Sent to the agent: ${excerpt(sent)}`);
+      c.note = info(`Sent: ${excerpt(sent)}`);
     },
     "say-tap-send": (c, payload) => {
       addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
@@ -543,7 +588,10 @@ export function createConversation(context: PluginActivationContext, deps: Conve
       stopSpeech(c);
       c.aux?.abort();
     },
-    "say-resumed": (c) => { c.note = RESUMED_LINE; },
+    "say-resumed": (c) => {
+      c.micBroken = false;
+      c.note = RESUMED_LINE;
+    },
     end: (c) => {
       stopSpeech(c);
       c.aux?.abort();
@@ -553,13 +601,15 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     "report-failure": (c, payload) => {
       stopSpeech(c);
       c.aux?.abort();
+      c.outcomesInFlight = [];
+      if (payload.micFailed === true) c.micBroken = true;
       c.failure = payload.line ?? problem("Conversation stopped");
     },
     none: () => undefined,
   };
 
   function syncMic(c: ActiveConversation): void {
-    const wanted = active === c && micWanted(c.situation.state, deps.handsFree());
+    const wanted = active === c && micWanted(c.situation.state, deps.duplex(), c.micBroken);
     if (wanted && c.listener === undefined) openMic(c);
     else if (!wanted && c.listener !== undefined) closeMic(c);
   }
@@ -568,76 +618,76 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     c.micGeneration += 1;
     const listener = c.listener;
     c.listener = undefined;
-    c.listenerState = { kind: "idle" };
-    listener?.cancel();
+    c.liveText = "";
+    listener?.stop();
+  }
+
+  function micFailed(c: ActiveConversation, line: ComposerStatusLine): void {
+    closeMic(c);
+    step(c, { kind: "step-failed" }, { line, micFailed: true });
   }
 
   function openMic(c: ActiveConversation): void {
     c.micGeneration += 1;
     const generation = c.micGeneration;
-    let heard = "";
-    const listener = deps.dictation.create({
-      onState: (state) => {
-        if (generation !== c.micGeneration) return;
-        c.listenerState = state;
-        if (state.kind === "idle") {
-          c.micGeneration += 1;
-          c.listener = undefined;
-          const words = heard.trim();
-          step(c, { kind: "utterance-final", heard: words !== "", spokenYes: isSpokenYes(words) }, { utterance: words });
-          return;
-        }
-        if (state.kind === "speaking") step(c, { kind: "voice-heard" });
-        const line = dictationStatus(state);
-        if (line?.severity === "problem") {
-          closeMic(c);
-          step(c, { kind: "step-failed" }, { line: problem(`Could not hear you: ${line.text}`) });
-          return;
-        }
+    const current = (): boolean => active === c && generation === c.micGeneration;
+    c.listenerOpenedAt = Date.now();
+    c.liveText = "";
+    c.listener = deps.listening.open({
+      onInterim: (text) => {
+        if (!current()) return;
+        c.liveText = text;
+        if (text !== "") step(c, { kind: "voice-heard" });
         deps.redraw();
       },
-      onTranscript: (text) => {
-        if (generation === c.micGeneration) heard = heard === "" ? text : `${heard} ${text}`;
+      onUtterance: (text) => {
+        if (!current()) return;
+        c.liveText = "";
+        step(c, { kind: "utterance", spokenYes: isSpokenYes(text) }, { utterance: text });
       },
-      onLiveTranscript: (text) => {
-        if (generation !== c.micGeneration) return;
-        heard = text;
-        c.liveText = text;
-        step(c, { kind: "voice-heard" });
+      onFailed: (message) => {
+        if (current()) micFailed(c, problem(`Could not hear you: ${message}`));
+      },
+      onEnded: () => {
+        if (!current()) return;
+        if (Date.now() - c.listenerOpenedAt < QUICK_CLOSE_MS) {
+          micFailed(c, CLOSED_LINE);
+          return;
+        }
+        closeMic(c);
+        syncMic(c);
         deps.redraw();
       },
     });
-    c.listener = listener;
-    void listener.toggle(deps.dictation.config());
   }
 
   function statusLine(c: ActiveConversation): ComposerStatusLine {
     if (c.note !== undefined) return c.note;
+    const heard = c.listener !== undefined && c.liveText !== "" ? info(`Listening… ${excerpt(c.liveText)}`) : undefined;
     switch (c.situation.state) {
       case "off": return info("Conversation ended");
-      case "ready": return info("Conversation: tap Talk to speak");
-      case "waiting-for-agent": return info("Conversation: waiting for the agent's reply");
-      case "briefing": return info("Conversation: summarising the reply…");
-      case "speaking": return info(`Speaking: ${excerpt(c.speech ?? "")}`);
       case "listening":
-        return info(c.listenerState.kind === "transcribing" ? "Transcribing what you said…" : `Listening… ${excerpt(c.liveText)}`.trimEnd());
-      case "thinking": return info("Conversation: thinking…");
+      case "waiting-for-agent":
+        return heard ?? info("Listening…");
+      case "briefing":
+      case "thinking":
+        return heard ?? info("Thinking…");
+      case "speaking": return info("Speaking…");
       case "confirming":
-        if (c.situation.proposal === "kept-out") return info("Your draft already has text: tap Voice to replace it with the proposal");
+        if (heard !== undefined) return heard;
+        if (c.situation.proposal === "kept-out") return info("Your draft has your own text; Use pi's draft replaces it");
         return c.composer.send === undefined
-          ? info("The draft is ready: edit it, tap Send to send it, or tap Talk to change it")
-          : info("The draft is ready: tap Send, or tap Talk and say \"send it\" (发送); tap Talk to change it");
-      case "sending": return info("Sending the draft…");
+          ? info("The draft is ready: edit it and tap Send")
+          : info("The draft is ready: tap Send, or say \"send it\" (发送)");
+      case "sending": return info("Sending…");
       case "paused": return info("Paused: the app went to the background");
       case "failed": return c.failure ?? problem("Conversation stopped");
     }
   }
 
   function presentationOf(c: ActiveConversation): ContributionPresentation {
-    if (c.situation.state === "listening") return { title: "Done talking", icon: icons.talk, pressed: true };
-    if (c.speech !== undefined) return { title: "Stop speaking", icon: icons.stop, pressed: false };
-    if (c.situation.state === "confirming" && c.situation.proposal === "kept-out") return { title: "Replace the draft", icon: icons.talk, pressed: false };
-    return { title: "Talk", icon: icons.talk, pressed: false };
+    const word = c.situation.state === "failed" && c.micBroken ? "Not listening." : PRESENTATION_WORDS[c.situation.state];
+    return { title: `${word} Tap to end the conversation.`, pressed: true };
   }
 
   const onVisibilityChange = (): void => {
@@ -650,7 +700,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
   }
 
   return {
-    offered: () => context.callOperation !== undefined && context.ui !== undefined && context.sessions !== undefined && deps.dictation.offered(),
+    offered: () => context.callOperation !== undefined && context.ui !== undefined && context.sessions !== undefined && deps.listening.unavailable() === undefined,
     isOn: (scope) => activeFor(scope) !== undefined,
     start: (composer, scope, cwd) => {
       deps.unlockSpeech();
@@ -659,19 +709,20 @@ export function createConversation(context: PluginActivationContext, deps: Conve
         scope,
         cwd,
         composer,
-        situation: { state: "off", beforeListening: "ready", proposal: "none", agentRunning: false, canSend: false, handsFree: false },
+        situation: { state: "off", proposal: "none", agentRunning: false, canSend: false, duplex: deps.duplex() },
         turns: [],
         log: [],
         sinceReply: 0,
         proposal: undefined,
         lastWritten: undefined,
         toolOutcomes: [],
+        outcomesInFlight: [],
         failure: undefined,
         note: undefined,
-        speech: undefined,
         speechGeneration: 0,
         listener: undefined,
-        listenerState: { kind: "idle" },
+        listenerOpenedAt: 0,
+        micBroken: false,
         liveText: "",
         micGeneration: 0,
         aux: undefined,
@@ -684,12 +735,20 @@ export function createConversation(context: PluginActivationContext, deps: Conve
       if (c !== undefined) step(c, { kind: "stop" });
     },
     log: (scope) => activeFor(scope)?.log,
-    talk: (composer) => {
-      const c = activeFor(composerScope(composer));
-      if (c === undefined) return;
-      c.composer = composer;
-      deps.unlockSpeech();
-      step(c, { kind: "talk-tapped" });
+    stopSpeaking: (scope) => {
+      const c = activeFor(scope);
+      if (c !== undefined) step(c, { kind: "stop-speaking" });
+    },
+    useProposal: (scope) => {
+      const c = activeFor(scope);
+      if (c !== undefined) step(c, { kind: "use-proposal" });
+    },
+    duplexChanged: () => {
+      if (active !== undefined) syncMic(active);
+    },
+    controls: (scope) => {
+      const c = activeFor(scope);
+      return c === undefined ? undefined : { speaking: c.situation.state === "speaking", keptOut: c.situation.state === "confirming" && c.situation.proposal === "kept-out" };
     },
     noteComposer: (composer) => {
       const c = activeFor(composerScope(composer));

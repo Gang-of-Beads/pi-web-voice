@@ -15,8 +15,13 @@ class SampleTap extends AudioWorkletProcessor {
 registerProcessor("sample-tap", SampleTap);
 `;
 
+/**
+ * Echo cancellation and noise suppression are asked for by name (most
+ * browsers default to them): a conversation that keeps listening while it
+ * speaks relies on the page's own speech being kept out of the microphone.
+ */
 export async function captureMicrophoneSamples(onSamples: SampleListener): Promise<() => void> {
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
   const context = new AudioContext();
   const moduleUrl = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: "text/javascript" }));
   try {

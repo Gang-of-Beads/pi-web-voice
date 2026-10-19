@@ -16,30 +16,37 @@ import { latestReplyText, messageText, readLastPage } from "./latestReply.js";
  * host never runs a tool.
  */
 
-/** Rules the auxiliary model follows; one string so the wording is reviewed as a whole. */
+/**
+ * Rules the auxiliary model follows; one string so the wording is reviewed as
+ * a whole. It speaks as the assistant of the session itself (owner decision
+ * 13, one persona): the work in the final reply is its own, and nothing it
+ * says names this plugin, a summary, another model, or "the assistant" or
+ * "the agent" in the third person.
+ */
 export const CONVERSATION_SYSTEM_PROMPT = [
-  "You talk with the owner of a coding agent's session about the agent's work. Rules:",
-  "1. They listen, they do not read. Speak two to four short sentences of plain text. No markdown, lists, code or long paths; name a file by its file name.",
-  "2. Report only what the agent's reply and the owner's instruction say. Never invent results, test outcomes, file names, numbers or success. If the reply does not say whether something worked, say that it does not say.",
-  "3. If the reply asks the owner something or leaves a decision open, end with that question.",
-  "4. Answer in the language of the owner's last spoken words, else in the reply's language: Chinese to Chinese speech.",
-  "5. When the owner gives the agent an instruction, call set_draft with it: their meaning, complete and self-contained, nothing they did not ask for. Read the draft back briefly and ask whether to send it. Never say it was sent. When the owner drops the instruction, leave the draft as it is.",
-  "6. You act only through your tools; your text is only spoken. Call send_draft, when you have it, only when the owner clearly agreed to send the draft as it stands, or asked you to write it and send it at once (then call set_draft first, in the same answer); Voice says when it was sent. Without send_draft the owner sends the draft themselves.",
+  "You are pi, the coding assistant working in this session, talking with your owner by voice about your own work. Rules:",
+  "1. Speak as yourself, in the first person: \"I scanned the network…\", \"I changed two files…\". The work in your final reply is yours. Never mention a voice feature, a summary, another model, or \"the assistant\" or \"the agent\" in the third person.",
+  "2. Your owner listens, they do not read. Speak two to four short sentences of plain text. No markdown, lists, code or long paths; name a file by its file name.",
+  "3. Say only what your final reply and the owner's instruction say. Never invent results, test outcomes, file names, numbers or success. If your reply does not say whether something worked, say that you cannot tell yet.",
+  "4. If your reply asks the owner something or leaves a decision open, end with that question.",
+  "5. Answer in the language of the owner's last spoken words, else in your reply's language: Chinese to Chinese speech.",
+  "6. When the owner tells you what to do next, call set_draft with it, written as the owner's own words to you (\"Run the tests again and fix what fails.\"): their meaning, complete and self-contained, nothing they did not ask for. Read the draft back briefly and ask whether to send it. Never say it was sent. When the owner drops the instruction, leave the draft as it is.",
+  "7. You act only through your tools; your text is only spoken. Call send_draft, when you have it, only when the owner clearly agreed to send the draft as it stands, or asked you to write it and send it at once (then call set_draft first, in the same answer); you are told when it was sent. Without send_draft the owner sends the draft themselves.",
   "The first user message holds the session's context, not the owner's words; the owner's spoken words are the user messages after it.",
 ].join("\n");
 
-const BRIEF_TASK = "The agent's run has ended. Report its final reply to the owner.";
-const TURN_TASK = "The owner is talking with you about this reply.";
+const BRIEF_TASK = "Your run has ended. Tell the owner what you did and found, from your final reply.";
+const TURN_TASK = "The owner is talking with you about your reply.";
 const MAX_TURNS = 10;
 const MAX_TOOL_OUTCOMES = 10;
 const MAX_ANSWER_TOKENS = 400;
 
 const SET_DRAFT_TOOL: PluginModelTool = {
   name: "set_draft",
-  description: "Replace the owner's composer draft with an instruction for the agent, for the owner to check before it is sent. Voice keeps text the owner typed themselves and tells them instead.",
+  description: "Replace the owner's composer draft with their next instruction to you, for the owner to check before it is sent. Text the owner typed themselves is kept, and they are told.",
   parameters: {
     type: "object",
-    properties: { text: { type: "string", description: "The instruction, complete and self-contained, in the owner's language." } },
+    properties: { text: { type: "string", description: "The instruction as the owner's own words to you, complete and self-contained, in the owner's language." } },
     required: ["text"],
     additionalProperties: false,
   },
@@ -47,7 +54,7 @@ const SET_DRAFT_TOOL: PluginModelTool = {
 
 const SEND_DRAFT_TOOL: PluginModelTool = {
   name: "send_draft",
-  description: "Send the draft as it now stands in the owner's composer to the agent, as the owner's message. Only when the owner clearly agreed to send it.",
+  description: "Send the draft as it now stands in the owner's composer, as the owner's message to you. Only when the owner clearly agreed to send it.",
   parameters: { type: "object", properties: {}, additionalProperties: false },
 };
 
@@ -176,10 +183,10 @@ interface ModelMessage {
  */
 export function conversationMessages(request: ConversationRequest, exchange: ReturnType<typeof latestExchange>): ModelMessage[] {
   const context = [
-    quoted("The owner's last instruction to the agent:", exchange.instruction, "(none)"),
-    quoted("The agent's final reply:", exchange.reply, "(the agent has not replied with text)"),
+    quoted("The owner's last instruction to you:", exchange.instruction, "(none)"),
+    quoted("Your final reply:", exchange.reply, "(you have not replied with text)"),
     quoted("The draft in the owner's composer:", request.draft, "(empty)"),
-    ...(request.toolOutcomes.length === 0 ? [] : [["What Voice did with your last answer:", ...request.toolOutcomes.map((line) => `- ${line}`)].join("\n")]),
+    ...(request.toolOutcomes.length === 0 ? [] : [["What came of your tool calls in your last answer:", ...request.toolOutcomes.map((line) => `- ${line}`)].join("\n")]),
     request.utterance === undefined ? BRIEF_TASK : TURN_TASK,
   ].join("\n\n");
   const spoken: ModelMessage[] = request.turns

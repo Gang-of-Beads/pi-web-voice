@@ -1,24 +1,27 @@
 import type { ComposerStatusLine, HtmlTemplateTag, PluginButton, PluginHostUi } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
-import type { ConversationLogEntry } from "./conversation.js";
-import type { SendMode } from "./lib/conversationStep.js";
+import { ASSISTANT_LABEL, type ConversationLogEntry } from "./conversation.js";
+import type { Duplex, SendMode } from "./lib/conversationStep.js";
 
 /**
  * The Voice page (Go to → Voice), drawn for the session on screen: this
- * device's reading, the conversation and its model, the preview of what was
- * said and written, and hands-free where the device class has passed its test.
- * The page only draws; readAloud.ts owns the state and the actions.
+ * device's reading, the conversation (its model, send mode, duplex and
+ * state), and the preview of what was said and written. Inside the
+ * conversation the assistant is one persona, "pi"; "Voice" names only the
+ * page and its settings. The page only draws; readAloud.ts owns the state
+ * and the actions.
  */
 
 export const VOICE_PAGE_ID = "workspace.voice";
 
 /**
  * The conversation section: unavailable here (with why), off (Start, disabled
- * with `why`, or by the model line above it), or on (End and its state).
+ * with `why`, or by the model line above it), or on (End, Stop speaking while
+ * it speaks, Use pi's draft while a proposal is kept out, and its state).
  */
 export type VoicePageConversation =
   | { readonly kind: "unavailable"; readonly line: ComposerStatusLine }
   | { readonly kind: "off"; readonly canStart: boolean; readonly why: string | undefined }
-  | { readonly kind: "on"; readonly state: ComposerStatusLine | undefined };
+  | { readonly kind: "on"; readonly state: ComposerStatusLine | undefined; readonly speaking: boolean; readonly keptOut: boolean };
 
 export interface VoicePageView {
   readonly sessionOnScreen: boolean;
@@ -35,9 +38,9 @@ export interface VoicePageView {
    * false the machine's Voice is too old for it, undefined no model to ask.
    */
   readonly sendMode: { readonly mode: SendMode; readonly autoSend: boolean | undefined };
+  /** This device's duplex: the microphone pauses while pi speaks, or keeps listening so the reader can cut in. */
+  readonly duplex: Duplex;
   readonly log: readonly ConversationLogEntry[] | undefined;
-  /** The hands-free switch; undefined where this device class has not passed the owner's test. */
-  readonly handsFree: boolean | undefined;
 }
 
 export interface VoicePageActions {
@@ -48,9 +51,12 @@ export interface VoicePageActions {
   readonly stopReading: () => void;
   readonly start: () => void;
   readonly end: () => void;
+  readonly stopSpeaking: () => void;
+  readonly useProposal: () => void;
   /** Keep this device's send mode; it applies from the next turn. */
   readonly chooseSendMode: (mode: SendMode) => void;
-  readonly toggleHandsFree: () => void;
+  /** Keep this device's duplex; it applies at once. */
+  readonly chooseDuplex: (duplex: Duplex) => void;
 }
 
 const OPENED_TAG = "pi-voice-page-opened";
@@ -67,12 +73,13 @@ export function defineVoicePageOpened(): void {
   });
 }
 
-const LOG_LABELS: Readonly<Record<ConversationLogEntry["kind"], string>> = {
-  owner: "You",
-  voice: "Voice",
-  "draft-written": "Draft written",
-  sent: "Sent to the agent",
-  ignored: "Tool call ignored",
+/** Who each preview entry is from, and its mark: the reader (their words, the draft written for them, what was sent as theirs) or pi. */
+const LOG_LABELS: Readonly<Record<ConversationLogEntry["kind"], { readonly who: string; readonly mark: string | undefined }>> = {
+  owner: { who: "You", mark: undefined },
+  voice: { who: ASSISTANT_LABEL, mark: undefined },
+  "draft-written": { who: "You", mark: "Draft" },
+  sent: { who: "You", mark: "Sent" },
+  ignored: { who: ASSISTANT_LABEL, mark: "Not done" },
 };
 
 export function renderVoicePage(html: HtmlTemplateTag, ui: PluginHostUi | undefined, view: VoicePageView, actions: VoicePageActions) {
@@ -103,7 +110,9 @@ export function renderVoicePage(html: HtmlTemplateTag, ui: PluginHostUi | undefi
       .pi-voice-page .entry .who { display: block; margin-bottom: 2px; color: var(--pi-muted); font-size: 0.85em; font-weight: 600; white-space: normal; }
       .pi-voice-page .entry.owner { background: var(--pi-msg-user-bg, var(--pi-selection-bg)); border-color: var(--pi-msg-user-border, var(--pi-accent-border)); }
       .pi-voice-page .entry.voice { background: var(--pi-msg-assistant-bg, var(--pi-surface)); border-color: var(--pi-msg-assistant-border, var(--pi-border)); }
-      .pi-voice-page .entry.draft-written, .pi-voice-page .entry.sent { background: var(--pi-msg-system-bg, var(--pi-purple-surface)); border-color: var(--pi-msg-system-border, var(--pi-purple-border)); }
+      .pi-voice-page .entry.draft-written, .pi-voice-page .entry.sent { background: var(--pi-msg-user-bg, var(--pi-selection-bg)); border-color: var(--pi-msg-user-border, var(--pi-accent-border)); border-style: dashed; }
+      .pi-voice-page .entry.sent { border-style: solid; }
+      .pi-voice-page .entry.ignored { color: var(--pi-muted); border-style: dashed; }
       @media (pointer: coarse) {
         .pi-voice-page .switch, .pi-voice-page .own-button, .pi-voice-page .option { min-height: 44px; }
       }
@@ -133,32 +142,33 @@ export function renderVoicePage(html: HtmlTemplateTag, ui: PluginHostUi | undefi
           : html`<fieldset>
               <legend>Send mode</legend>
               <label class="option"><input type="radio" name="pi-voice-send-mode" .checked=${view.sendMode.mode === "draft"} @change=${() => { actions.chooseSendMode("draft"); }}><span>Draft</span>
-                <span class="note">Voice writes what you agree on into the draft; you send it with Send, or by saying "send it" (发送).</span></label>
+                <span class="note">${ASSISTANT_LABEL} writes what you agree on into the draft; you send it with Send, or by saying "send it" (发送).</span></label>
               <label class=${view.sendMode.autoSend === true ? "option" : "option disabled"}><input type="radio" name="pi-voice-send-mode" .checked=${view.sendMode.mode === "auto"} ?disabled=${view.sendMode.autoSend !== true} @change=${() => { actions.chooseSendMode("auto"); }}><span>Auto send</span>
-                <span class="note">Voice may also send the draft when it judges you agreed, and says what it sent.${view.sendMode.autoSend === false ? " Needs a newer Voice on this machine." : ""} Changes apply from your next words.</span></label>
+                <span class="note">${ASSISTANT_LABEL} may also send the draft when it judges you agreed, and says what it sent.${view.sendMode.autoSend === false ? " Needs a newer version of this plugin on this machine." : ""} Changes apply from your next words.</span></label>
+            </fieldset>
+            <fieldset>
+              <legend>While ${ASSISTANT_LABEL} speaks</legend>
+              <label class="option"><input type="radio" name="pi-voice-duplex" .checked=${view.duplex === "auto-pause"} @change=${() => { actions.chooseDuplex("auto-pause"); }}><span>Pause listening</span>
+                <span class="note">The microphone pauses while ${ASSISTANT_LABEL} speaks and listens again when it stops.</span></label>
+              <label class="option"><input type="radio" name="pi-voice-duplex" .checked=${view.duplex === "barge-in"} @change=${() => { actions.chooseDuplex("barge-in"); }}><span>Keep listening</span>
+                <span class="note">Speak to cut in: ${ASSISTANT_LABEL} stops at once and hears you. Works best with headphones.</span></label>
             </fieldset>
             <div class="actions">${view.conversation.kind === "on"
-              ? button({ label: "End conversation", run: actions.end })
+              ? html`${button({ label: "End conversation", run: actions.end })}${view.conversation.speaking ? button({ label: "Stop speaking", run: actions.stopSpeaking }) : null}${view.conversation.keptOut ? button({ label: `Use ${ASSISTANT_LABEL}'s draft`, run: actions.useProposal }) : null}`
               : button({ label: "Start conversation", primary: true, disabled: !view.conversation.canStart, run: actions.start })}</div>
             ${view.conversation.kind === "off" && view.conversation.why !== undefined ? html`<p class="note">${view.conversation.why}</p>` : null}
             ${view.conversation.kind === "on" && view.conversation.state !== undefined ? statusLine(view.conversation.state) : null}
-            <p class="note">A model reports each reply and talks it over with you; what you agree on becomes the draft. During a conversation the Voice button in the composer is Talk.</p>`}
+            <p class="note">${ASSISTANT_LABEL} tells you what it did when a reply ends and talks it over with you; what you agree on becomes the draft. While the conversation is on, the microphone listens all the time; the speaker button in the composer ends it.</p>`}
       </section>
       <section>
         <h2>Preview</h2>
         ${view.log === undefined || view.log.length === 0
           ? html`<p class="line">Nothing said yet.</p>`
-          : html`<ol class="entries">${view.log.map((entry) => html`<li class=${`entry ${entry.kind}`}><span class="who">${LOG_LABELS[entry.kind]}</span>${entry.text}</li>`)}</ol>`}
+          : html`<ol class="entries">${view.log.map((entry) => {
+            const label = LOG_LABELS[entry.kind];
+            return html`<li class=${`entry ${entry.kind}`}><span class="who">${label.mark === undefined ? label.who : `${label.who} · ${label.mark}`}</span>${entry.text}</li>`;
+          })}</ol>`}
         <p class="note">Kept in this page only, until the conversation ends.</p>
       </section>
-      ${view.handsFree === undefined
-        ? null
-        : html`<section>
-            <h2>Hands-free</h2>
-            <button type="button" class="switch" role="switch" aria-checked=${String(view.handsFree)} @click=${actions.toggleHandsFree}>
-              <span>Hands-free conversation</span><span>${view.handsFree ? "On" : "Off"}</span>
-            </button>
-            <p class="note">The microphone stays open while Voice speaks, so you can cut in by voice, and listens again after it; on this device only.</p>
-          </section>`}
     </div>`;
 }
