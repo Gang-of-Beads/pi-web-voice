@@ -1868,6 +1868,7 @@ function createConversation(context, deps) {
   return {
     offered: () => context.callOperation !== void 0 && context.ui !== void 0 && context.sessions !== void 0 && deps.listening.unavailable() === void 0,
     isOn: (scope) => activeFor(scope) !== void 0,
+    running: () => active !== void 0,
     start: (composer, scope, cwd) => {
       deps.unlockSpeech();
       if (active !== void 0) step(active, { kind: "stop" });
@@ -2590,6 +2591,7 @@ function createReadAloud(context, deps) {
     micOpened: () => {
       player.micOpened();
     },
+    conversationRunning: () => conversation.running(),
     dispose: () => {
       for (const unsubscribe of unsubscribers) unsubscribe?.();
       conversation.dispose();
@@ -2623,6 +2625,7 @@ function dictationStatus(state) {
 function composerScopeKey(composer) {
   return JSON.stringify([composer.machineId ?? null, composer.sessionId ?? null]);
 }
+var CONVERSATION_RUNNING_REASON = "Not available during a conversation";
 var plugin = {
   apiVersion: 2,
   name: "Voice",
@@ -2665,6 +2668,7 @@ var plugin = {
       return "Conversation listens through live transcription; set plugins.voice.settings.endpoint and plugins.voice.settings.streaming.";
     }
     function openListening(callbacks) {
+      for (const run of runs) void run.controller.stop();
       const route = chooseDictationRoute(config);
       if (route.kind !== "live") {
         queueMicrotask(() => {
@@ -2730,13 +2734,18 @@ var plugin = {
           title: "Dictate",
           icon: context.svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0"></path><path d="M12 18v3"></path></svg>`,
           available: () => dictationOffered(config),
-          enabled: (composer) => dictationEnabled(runOf(composer)?.state ?? { kind: "idle" }, composer),
+          enabled: (composer) => !readAloud.conversationRunning() && dictationEnabled(runOf(composer)?.state ?? { kind: "idle" }, composer),
+          disabledReason: () => readAloud.conversationRunning() ? CONVERSATION_RUNNING_REASON : void 0,
           status: (composer) => {
             const run = runOf(composer);
             return run === void 0 ? void 0 : dictationStatus(run.state);
           },
           run: async (composer) => {
             if (!dictationOffered(config) || composer.signal?.aborted === true) return;
+            if (readAloud.conversationRunning()) {
+              composer.notify(CONVERSATION_RUNNING_REASON, "info");
+              return;
+            }
             readAloud.micOpened();
             await runFor(composer).controller.toggle(config);
           }

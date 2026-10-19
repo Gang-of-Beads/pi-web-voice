@@ -40,6 +40,8 @@ export interface ReadAloud {
   readonly page: WorkspacePanelContribution;
   /** The microphone is opening (Dictate): speech stops so it does not dictate itself. */
   micOpened(): void;
+  /** A conversation is listening somewhere: Dictate would be a second recogniser. */
+  conversationRunning(): boolean;
   dispose(): void;
 }
 
@@ -487,6 +489,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     messageAction,
     page,
     micOpened: () => { player.micOpened(); },
+    conversationRunning: () => conversation.running(),
     dispose: () => {
       for (const unsubscribe of unsubscribers) unsubscribe?.();
       conversation.dispose();

@@ -52,6 +52,8 @@ export interface Conversation {
   /** Whether this page can hold a conversation at all (the host's members and dictation to listen with). */
   offered(): boolean;
   isOn(scope: SpeechScope | undefined): boolean;
+  /** A conversation is on for any session: the microphone is its alone. */
+  running(): boolean;
   start(composer: ComposerRuntimeContext, scope: SpeechScope, cwd: string | undefined): void;
   end(scope: SpeechScope | undefined): void;
   /** The preview of the conversation on this session, oldest first; undefined when none is on. */
@@ -701,6 +703,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
   return {
     offered: () => context.callOperation !== undefined && context.ui !== undefined && context.sessions !== undefined && deps.listening.unavailable() === undefined,
     isOn: (scope) => activeFor(scope) !== undefined,
+    running: () => active !== undefined,
     start: (composer, scope, cwd) => {
       deps.unlockSpeech();
       if (active !== undefined) step(active, { kind: "stop" });
