@@ -6,6 +6,8 @@ import { parseStreaming } from "../voiceSettings.js";
  * mints Azure's): OpenAI Realtime compatible services and Deepgram. The key
  * stays here, in `serverSettings.streaming.key`; the page gets a token that
  * expires, minted from the same url the socket uses so the two cannot drift.
+ * A `ws:` url mints only on this machine (localhost, 127.0.0.0/8, ::1): to
+ * any other host the key would cross the network in clear text.
  *
  * - `openai-realtime`: `POST <socket url as http(s)>/client_secrets` with
  *   `Authorization: Bearer <key>` (OpenAI's Realtime client secrets, the
@@ -32,7 +34,7 @@ export interface StreamingTokenConfig {
 /**
  * What this machine can mint for its streaming block: nothing to mint (no
  * block, or Azure Speech, whose token `speech.token` mints), a usable config,
- * or what is missing, said plainly.
+ * or what is missing or refused, said plainly.
  */
 export type StreamingTokenSource =
   | { readonly kind: "not-minted" }
@@ -59,6 +61,10 @@ export function resolveStreamingToken(settings: JsonObject, serverSettings: Json
   const missing: string[] = [];
   const url = nonEmpty(streaming.url);
   if (url === undefined) missing.push("plugins.voice.settings.streaming.url");
+  const plainHost = url === undefined ? undefined : remotePlainSocketHost(url);
+  if (plainHost !== undefined) {
+    return { kind: "missing", message: `Live transcription refuses to send the key over ws:// to ${plainHost}; use wss://` };
+  }
   const model = nonEmpty(streaming.model);
   const modelNeed = NEEDS_MODEL[protocol];
   if (model === undefined && modelNeed !== undefined) missing.push(`plugins.voice.settings.streaming.model (${modelNeed})`);
@@ -71,6 +77,18 @@ export function resolveStreamingToken(settings: JsonObject, serverSettings: Json
     return { kind: "missing", message: `Live transcription through ${protocol} needs ${missing.join(" and ")}.` };
   }
   return { kind: "ready", config: { protocol, url, key, model, language: nonEmpty(streaming.language) } };
+}
+
+/** Loopback hosts as WHATWG URL spells them (it writes 127.1 as 127.0.0.1 and keeps IPv6 brackets). */
+function isLoopback(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/u.test(hostname);
+}
+
+/** The host a `ws:` url names when it is not this machine: minting there would send the key in clear text. */
+function remotePlainSocketHost(socketUrl: string): string | undefined {
+  if (!URL.canParse(socketUrl)) return undefined;
+  const url = new URL(socketUrl);
+  return url.protocol === "ws:" && !isLoopback(url.hostname) ? url.host : undefined;
 }
 
 /** The url a socket url's service answers plain requests on: ws→http, wss→https. */

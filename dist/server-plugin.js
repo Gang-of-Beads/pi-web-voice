@@ -105,6 +105,10 @@ function resolveStreamingToken(settings, serverSettings) {
   const missing = [];
   const url = nonEmpty(streaming.url);
   if (url === void 0) missing.push("plugins.voice.settings.streaming.url");
+  const plainHost = url === void 0 ? void 0 : remotePlainSocketHost(url);
+  if (plainHost !== void 0) {
+    return { kind: "missing", message: `Live transcription refuses to send the key over ws:// to ${plainHost}; use wss://` };
+  }
   const model = nonEmpty(streaming.model);
   const modelNeed = NEEDS_MODEL[protocol];
   if (model === void 0 && modelNeed !== void 0) missing.push(`plugins.voice.settings.streaming.model (${modelNeed})`);
@@ -117,6 +121,14 @@ function resolveStreamingToken(settings, serverSettings) {
     return { kind: "missing", message: `Live transcription through ${protocol} needs ${missing.join(" and ")}.` };
   }
   return { kind: "ready", config: { protocol, url, key, model, language: nonEmpty(streaming.language) } };
+}
+function isLoopback(hostname) {
+  return hostname === "localhost" || hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/u.test(hostname);
+}
+function remotePlainSocketHost(socketUrl) {
+  if (!URL.canParse(socketUrl)) return void 0;
+  const url = new URL(socketUrl);
+  return url.protocol === "ws:" && !isLoopback(url.hostname) ? url.host : void 0;
 }
 function requestUrl(socketUrl) {
   const url = new URL(socketUrl);

@@ -72,7 +72,7 @@ Then restart the session daemon and reload the tab; a changed `settings` or `ser
 
 ### Live transcription services
 
-The page connects to the socket itself, with a short-lived token the server part mints from the key in `serverSettings`; the key never reaches a browser.
+The page connects to the socket itself, with a short-lived token the server part mints from the key in `serverSettings`; the key never reaches a browser. A `ws://` url is refused unless it names this machine (`localhost`, `127.0.0.0/8`, `::1`), because minting would send the key in clear text: the card and the composer say "Live transcription refuses to send the key over ws:// to <host>; use wss://".
 
 | `protocol` | `url` | How the token is minted |
 |---|---|---|
