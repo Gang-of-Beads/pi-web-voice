@@ -14,7 +14,7 @@ A [PI WEB](https://github.com/Gang-of-Beads/pi-web) plugin for voice: a **Dictat
 - PI WEB opened over HTTPS (or on `localhost`): browsers allow the microphone only on a secure page. See [remote access](https://github.com/Gang-of-Beads/pi-web/blob/main/docs/install.md#remote-access).
 - A speech-to-text service you configure, such as an Azure Speech resource.
 - For conversation mode: a PI WEB release newer than 2.202610.14 that lets plugins call models (`plugins.<id>.models`), and dictation configured.
-- For reading replies aloud: a PI WEB release newer than 2.202610.14. On older releases the Voice dialog offers only **Read the last reply**, and says that reading replies as they end needs a newer PI WEB.
+- For reading replies aloud: a PI WEB release newer than 2.202610.14. On older releases the Voice page offers only **Read the last reply**, and says that reading replies as they end needs a newer PI WEB. A PI WEB that cannot open a plugin's page from a button shows a small **Voice on this device** dialog instead, with this device's rows; the Voice page is still in **Go to**.
 
 ## Install
 
@@ -69,10 +69,11 @@ Then restart the session daemon and reload the tab; a changed `settings` or `ser
 
 ## Read replies aloud
 
-The **Voice** button (a speaker) sits beside **Dictate**. Tap it to open **Voice on this device**:
+The **Voice** button (a speaker) sits beside **Dictate**. Tap it to open the **Voice** page (also in **Go to**), which belongs to the session on screen. Its first section, **This device**:
 
-- **Read replies aloud** (off until you turn it on): when a run of the session on screen ends, this device reads its last reply. The choice belongs to this browser; another phone or computer has its own. Only a page that is on screen speaks, and a run another device asked for is not read here.
-- **Read the last reply**: reads the session's last reply now.
+- **Read replies aloud** (off until you turn it on): when a run of the session on screen ends, this device reads its last reply. The choice belongs to this browser; another phone or computer has its own. Only a PI WEB tab that is on screen speaks, and a run another device asked for is not read here.
+- **Read the last reply**: reads the session's last reply now (**Stop reading** while something is read).
+- Which voice speaks: the Azure voice, or "the browser voice (lower quality)".
 
 Each assistant message also has a **Read aloud** button (a speaker, left of Copy) that reads that message; while it reads, the button shows a stop mark and a tap stops it. A reply still being written has no such button yet. Reading another message, or a reply that ends, replaces what was being read.
 
@@ -91,25 +92,27 @@ What is read, and what is not:
 - A long reply stops after `speech.maxChars` characters, at the end of a sentence, and says the rest is on screen.
 - A run that only used tools has no words to read, and the status line says so; the reply before it is not read instead.
 - Speech stops when a new run starts in that session, when you press Stop, start dictating, leave the session, or the page goes to the background (it does not resume by itself).
-- On a phone, sound can only start after a tap: tap **Voice** once after opening the page.
+- On a phone, sound can only start after a tap: tap **Voice** once after opening PI WEB.
 
 | Key | Meaning |
 |---|---|
 | `settings.speech.voice` | The Azure voice. Default `zh-CN-XiaoxiaoNeural`, which also reads English words in a Chinese reply. |
 | `settings.speech.maxChars` | Where a reading stops. Default `700`. |
 
-Without an `azureSpeech` block the browser's own voice reads, and the dialog says "browser voice (lower quality)". A browser with no voice of its own shows no Voice button.
+Without an `azureSpeech` block the browser's own voice reads, and the Voice page says "browser voice (lower quality)". A browser with no voice of its own shows no Voice button.
 
 ## Conversation mode
 
-**Start conversation** in the Voice dialog turns the session on screen into a spoken conversation. A model reports each reply instead of reading it, you answer by voice, and an instruction you agree on is written into the composer as the draft, where you can read and change it before you press **Send**. The model never sends anything.
+**Start conversation** on the Voice page turns the session on screen into a spoken conversation. A model reports each reply instead of reading it, you answer by voice, and an instruction you agree on is written into the composer as the draft, where you can read and change it before you press **Send**. The model never sends anything.
 
 1. When a run ends (or at once, if the agent is idle), the model summarises the reply aloud in two to four sentences, in the language you last spoke, else the reply's, and ends with the reply's open question if it has one. It reports only what the reply says.
 2. While the mode is on, the Voice button is **Talk**: tap it, speak, and tap **Done talking** (a recorded clip also ends by itself when you stop speaking). The microphone is closed while Voice speaks; tapping Talk while it speaks stops it and listens.
 3. When you tell it what the agent should do, it writes that as the draft and asks whether to send it. A draft you typed yourself is never overwritten: Voice says so, and a tap on Voice replaces it with the proposal.
 4. Press **Send** as usual, or tap **Talk** and say one of the fixed phrases "发送", "发吧", "确认", "send", "send it" or "yes, send" (nothing else counts, and the model is not asked). Voice then presses Send for the draft on screen, with any changes you made; the message's details say "Sent with Voice". It never sends a proposal that did not go into the draft, and on a PI WEB without this it says "Tap Send to send it". The next reply is reported the same way.
 
-The action palette's **Voice conversation** shows what was said and **End conversation**. The conversation is kept only in this page: leaving the session or ending it drops it.
+The page's **Conversation** section says which model talks ("Model: provider/model-id, reasoning off"), asked from the machine each time the page opens, or why there is none; without a usable model **Start conversation** is disabled. It also shows the conversation's state ("Listening…", "Speaking: …") and **End conversation**. **Send mode** is **Draft**: Voice writes the draft and you send it, as above. **Auto send**, where Voice may also send the draft when you agree, is shown but needs a newer PI WEB.
+
+The **Preview** section lists the conversation like the chat: what you said (**You**), Voice's replies (**Voice**), each **Draft written** and each draft Voice **Sent to the agent**. It is kept only in this browser page, until the conversation ends: ending it, or switching to another session, drops it. Closing the Voice page does not end the conversation; go back to the chat and use **Talk**.
 
 The model sees the session's last instruction, the agent's final reply, what was said since that reply (at most ten turns), and the current draft; not tool output or earlier turns. An answer that is not the JSON it was asked for is spoken as it came and writes no draft.
 
@@ -128,13 +131,13 @@ Grant Voice a model in the machine's config, next to `settings` (a cheap model w
 
 | Key | Meaning |
 |---|---|
-| `models` | The models Voice may call on this machine (PI WEB's model grant). Without it there is no conversation: the status line says "Conversation needs a model granted to Voice in config". |
+| `models` | The models Voice may call on this machine (PI WEB's model grant). Without it there is no conversation: the Voice page says "No model is granted to Voice. Add plugins.voice.models in config." |
 | `settings.conversation.model` | Which granted model talks. Default: the first one in `models`. |
 | `settings.conversation.reasoning` | `off` (default), `minimal` or `low`. Anything else is refused, and the plugin's card says so. |
 
 ### Hands-free
 
-A **Hands-free conversation** switch (per device, off by default) keeps the microphone open while Voice speaks, so you can cut in by voice, and listens again when it stops. It relies on the browser's echo cancellation keeping Voice's own speech out of the microphone, and on a phone opening the microphone can move speech to the earpiece, so the switch appears only on device classes that have passed a device test. None has yet; the classes are desktop, Android and iOS (iPadOS counts as iOS), listed in `HANDS_FREE_PASSED_DEVICE_CLASSES` (`src/lib/handsFree.ts`).
+A **Hands-free conversation** switch on the Voice page (per device, off by default) keeps the microphone open while Voice speaks, so you can cut in by voice, and listens again when it stops. It relies on the browser's echo cancellation keeping Voice's own speech out of the microphone, and on a phone opening the microphone can move speech to the earpiece, so the switch (and the page's **Hands-free** section) appears only on device classes that have passed a device test. None has yet; the classes are desktop, Android and iOS (iPadOS counts as iOS), listed in `HANDS_FREE_PASSED_DEVICE_CLASSES` (`src/lib/handsFree.ts`).
 
 To pass a class, use a real device of that class with a local build that adds the class to that list: Voice's speech at normal volume must not trigger listening by itself for a whole brief (try loudspeaker and headphones); saying something while it speaks must stop it and be transcribed; speech must stay on the loudspeaker at normal volume with the microphone open; and locking the screen or switching apps must pause the conversation without it resuming by itself.
 

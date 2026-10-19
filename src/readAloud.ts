@@ -1,5 +1,6 @@
-import type { ComposerContribution, ComposerRuntimeContext, ComposerStatusLine, MessageActionContribution, MessageActionRow, PluginAction, PluginActivationContext, PluginDialogHandle, SessionFactScope, SessionRunEndedFact } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
-import { createConversation, type ConversationDeps } from "./conversation.js";
+import type { ComposerContribution, ComposerRuntimeContext, ComposerStatusLine, MessageActionContribution, MessageActionRow, PluginActivationContext, PluginDialogHandle, SessionFactScope, SessionRunEndedFact, WorkspacePanelContext, WorkspacePanelContribution } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
+import { createConversation, modelReadiness, type ConversationDeps, type ModelReadiness } from "./conversation.js";
+import { defineVoicePageOpened, renderVoicePage, VOICE_PAGE_ID, type VoicePageConversation, type VoicePageView } from "./voicePage.js";
 import { deviceClass, handsFreeOffered } from "./lib/handsFree.js";
 import { ReadAloudPlayer, sameScope, type ReadingSource, type ReadingWords, type SpeechEngine, type SpeechScope } from "./lib/readAloudPlayer.js";
 import { runEndReading, type RunEndReading } from "./lib/playbackStep.js";
@@ -20,9 +21,12 @@ import type { ReadAloudSettings } from "./voiceSettings.js";
  * "Read replies aloud" is this device's choice, kept in this browser, off
  * until the reader turns it on.
  *
- * The dialog also starts conversation mode (conversation.ts): while it is on
- * for the session on screen, the Voice control is Talk, and a run that ends
- * is reported by the auxiliary model instead of read.
+ * The Voice page (Go to → Voice, voicePage.ts) holds this device's switches
+ * and conversation mode (conversation.ts), and the Voice control opens it;
+ * a host that cannot open a page gets the small dialog with this device's
+ * rows instead. While a conversation is on for the session on screen, the
+ * Voice control is Talk, and a run that ends is reported by the auxiliary
+ * model instead of read.
  */
 
 const READ_REPLIES_KEY = "pi-web-voice.read-replies";
@@ -31,8 +35,8 @@ const HANDS_FREE_KEY = "pi-web-voice.hands-free";
 export interface ReadAloud {
   readonly composer: ComposerContribution;
   readonly messageAction: MessageActionContribution;
-  /** "Voice conversation": the conversation's log and End conversation. */
-  readonly actions: PluginAction[];
+  /** The Voice page in Go to. */
+  readonly page: WorkspacePanelContribution;
   /** The microphone is opening (Dictate): speech stops so it does not dictate itself. */
   micOpened(): void;
   dispose(): void;
@@ -114,6 +118,11 @@ export function createReadAloud(context: PluginActivationContext, deps: {
   let ownMachineId: string | undefined;
   let onScreen: SpeechScope | undefined;
   let redrawComposer: (() => void) | undefined;
+  let redrawPage: (() => void) | undefined;
+  /** The newest composer context for the session on screen: what a conversation started on the page writes through. */
+  let composerOnScreen: ComposerRuntimeContext | undefined;
+  /** What the machine said about Voice's model when the page last opened; undefined until it answers. */
+  let model: ModelReadiness | undefined;
   let audio: HTMLAudioElement | undefined;
   const cwds = new Map<string, string>();
 
@@ -133,8 +142,8 @@ export function createReadAloud(context: PluginActivationContext, deps: {
   const player = new ReadAloudPlayer({
     engine: () => engine() ?? speechless,
     maxChars: () => deps.settings().maxChars,
-    onChange: () => { redrawComposer?.(); },
-    describeError: (error) => context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error)),
+    onChange: () => { redraw(); },
+    describeError,
   });
 
   const conversation = createConversation(context, {
@@ -144,8 +153,13 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     dictation: deps.dictation,
     handsFree: () => handsFreeOfferedHere() && switchOn(HANDS_FREE_KEY),
     boardStreaming: (scope) => context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.streaming,
-    redraw: () => { redrawComposer?.(); },
+    redraw: () => { redraw(); },
   });
+
+  function redraw(): void {
+    redrawComposer?.();
+    redrawPage?.();
+  }
 
   function rememberCwd(scope: SpeechScope, cwd: string | undefined): void {
     if (cwd !== undefined && cwd !== "") cwds.set(scopeKey(scope), cwd);
@@ -161,7 +175,10 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     redrawComposer = composer.requestUpdate;
     ownMachineId ??= composer.machineId;
     const scope = composerScope(composer);
-    if (scope !== undefined && composer.signal?.aborted !== true) onScreen = scope;
+    if (scope !== undefined && composer.signal?.aborted !== true) {
+      onScreen = scope;
+      composerOnScreen = composer;
+    }
   }
 
   async function latestReplyWords(scope: SpeechScope, cwd: string | undefined): Promise<ReadingWords> {
@@ -243,10 +260,11 @@ export function createReadAloud(context: PluginActivationContext, deps: {
       const state = target.querySelector("[data-switch-state]");
       if (state !== null) state.textContent = on ? "On" : "Off";
     }
-    redrawComposer?.();
+    redraw();
   }
 
-  function openDialog(composerContext: ComposerRuntimeContext, scope: SpeechScope | undefined): void {
+  /** The fallback for a host that cannot open the Voice page: this device's rows only. */
+  function openDialog(scope: SpeechScope | undefined): void {
     const ui = context.ui;
     if (ui === undefined) return;
     let handle: PluginDialogHandle | undefined;
@@ -271,16 +289,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
         ${scope === undefined
           ? null
           : html`<button type="button" style=${ROW_STYLE} @click=${() => { close(); readLastReply(scope, cwd); }}>Read the last reply</button>`}
-        ${scope === undefined || !conversation.offered()
-          ? null
-          : html`<button type="button" style=${ROW_STYLE} @click=${() => { close(); conversation.start(composerContext, scope, cwd); }}>Start conversation</button>
-            <p style=${NOTE_STYLE}>A model reports each reply and talks it over with you; what you agree on becomes the draft, and you send it.</p>`}
-        ${scope === undefined || !conversation.offered() || !handsFreeOfferedHere()
-          ? null
-          : html`<button type="button" role="switch" aria-checked=${String(switchOn(HANDS_FREE_KEY))} style=${ROW_STYLE} @click=${(event: Event) => { toggleSwitch(HANDS_FREE_KEY, event); }}>
-              <span>Hands-free conversation</span><span data-switch-state>${switchOn(HANDS_FREE_KEY) ? "On" : "Off"}</span>
-            </button>
-            <p style=${NOTE_STYLE}>The microphone stays open while Voice speaks, so you can cut in by voice, and listens again after it; on this device only.</p>`}
+        ${conversation.offered() ? html`<p style=${NOTE_STYLE}>Conversation is on the Voice page in Go to.</p>` : null}
       </div>`,
     });
   }
@@ -318,7 +327,9 @@ export function createReadAloud(context: PluginActivationContext, deps: {
       engine()?.unlock();
       const wasReading = player.isReading(scope);
       player.voiceTapped();
-      if (!wasReading) openDialog(composerContext, scope);
+      if (wasReading) return;
+      if (context.openPage === undefined) openDialog(scope);
+      else context.openPage(`${context.runtimePluginId}:${VOICE_PAGE_ID}`);
     },
   };
 
@@ -354,10 +365,83 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     },
   };
 
+  function askModel(): void {
+    const call = context.callOperation;
+    if (call === undefined) return;
+    model = { line: { text: "Checking which model Voice may use…", severity: "info" }, blocksStart: false };
+    call("conversation.status").then((answer) => { model = modelReadiness(answer); }, (error: unknown) => {
+      model = { line: { text: `Could not ask this machine which model Voice may use: ${describeError(error)}`, severity: "problem" }, blocksStart: false };
+    }).finally(redraw);
+  }
+
+  function describeError(error: unknown): string {
+    return context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error));
+  }
+
+  function pageConversation(scope: SpeechScope | undefined): VoicePageConversation {
+    if (scope === undefined) return { kind: "unavailable", line: { text: "Open a session to talk it over with Voice.", severity: "info" } };
+    if (!deps.dictation.offered()) return { kind: "unavailable", line: { text: "Conversation listens through dictation, which is not configured for Voice (plugins.voice.settings.endpoint).", severity: "problem" } };
+    if (!conversation.offered()) return { kind: "unavailable", line: { text: "Conversation needs a newer PI WEB.", severity: "problem" } };
+    if (conversation.isOn(scope)) return { kind: "on", state: conversation.status(scope) };
+    if (model?.blocksStart === true) return { kind: "off", canStart: false, why: undefined };
+    if (!sameScope(composerOnScreen === undefined ? undefined : composerScope(composerOnScreen), scope)) {
+      return { kind: "off", canStart: false, why: "Conversation writes into this session's composer; open its chat first." };
+    }
+    return { kind: "off", canStart: true, why: undefined };
+  }
+
+  function pageScope(panel: WorkspacePanelContext): { readonly scope: SpeechScope | undefined; readonly cwd: string | undefined } {
+    const session = panel.state?.selectedSession;
+    if (session?.id === undefined) return { scope: undefined, cwd: undefined };
+    const scope = { machineId: panel.machine.id, sessionId: session.id };
+    rememberCwd(scope, session.cwd);
+    return { scope, cwd: cwdOf(scope) };
+  }
+
+  defineVoicePageOpened();
+  const page: WorkspacePanelContribution = {
+    id: VOICE_PAGE_ID,
+    title: "Voice",
+    icon: icons.rowSpeaker,
+    order: 70,
+    render: (panel) => {
+      redrawPage = () => { panel.host.requestRender(); };
+      ownMachineId ??= panel.machine.id;
+      const { scope, cwd } = pageScope(panel);
+      const conversationView = pageConversation(scope);
+      const view: VoicePageView = {
+        sessionOnScreen: scope !== undefined,
+        engineLine: engineLabel(),
+        reading: conversation.isOn(scope) ? { active: false, line: undefined } : { active: player.isReading(scope), line: player.status(scope) },
+        readReplies: context.sessions === undefined ? undefined : readRepliesOn(),
+        model: conversationView.kind === "unavailable" ? undefined : model?.line,
+        conversation: conversationView,
+        log: conversation.log(scope),
+        handsFree: conversationView.kind !== "unavailable" && handsFreeOfferedHere() ? switchOn(HANDS_FREE_KEY) : undefined,
+      };
+      return renderVoicePage(html, context.ui, view, {
+        opened: askModel,
+        toggleReadReplies: () => { storeSwitch(READ_REPLIES_KEY, !readRepliesOn()); redraw(); },
+        readLastReply: () => {
+          engine()?.unlock();
+          if (scope !== undefined) readLastReply(scope, cwd);
+        },
+        start: () => {
+          const composerContext = composerOnScreen;
+          if (scope === undefined || composerContext === undefined || !sameScope(composerScope(composerContext), scope)) return;
+          conversation.start(composerContext, scope, cwd);
+        },
+        stopReading: () => { player.voiceTapped(); },
+        end: () => { conversation.end(scope); },
+        toggleHandsFree: () => { storeSwitch(HANDS_FREE_KEY, !switchOn(HANDS_FREE_KEY)); redraw(); },
+      });
+    },
+  };
+
   return {
     composer,
     messageAction,
-    actions: [conversation.action],
+    page,
     micOpened: () => { player.micOpened(); },
     dispose: () => {
       for (const unsubscribe of unsubscribers) unsubscribe?.();

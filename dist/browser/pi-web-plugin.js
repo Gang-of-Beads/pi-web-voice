@@ -1334,6 +1334,22 @@ function answerEvent(answer) {
   if (typeof kind === "string" && Object.hasOwn(TRANSCRIPT_LINES, kind)) return failed(TRANSCRIPT_LINES[kind] ?? problem(kind));
   return failed(problem("The machine's answer about the conversation was not understood"));
 }
+var CONFIG_REFUSALS = ["not-granted", "unknown-model", "no-auth"];
+function modelReadiness(answer) {
+  const kind = field(answer, "kind");
+  const model = field(answer, "model");
+  const name = typeof model === "string" ? model : "";
+  const reasoning = field(answer, "reasoning");
+  if (kind === "ready") return { line: info(`Model: ${name}, reasoning ${typeof reasoning === "string" ? reasoning : "off"}`), blocksStart: false };
+  if (kind === "no-grant") return { line: problem("No model is granted to Voice. Add plugins.voice.models in config."), blocksStart: true };
+  const reason = field(answer, "reason");
+  if (kind === "refused" && typeof reason === "string") {
+    return { line: problem(REFUSALS[reason]?.(name) ?? `The model ${name} cannot be called on this machine now (${reason})`), blocksStart: CONFIG_REFUSALS.includes(reason) };
+  }
+  const message = field(answer, "message");
+  if (kind === "misconfigured" && typeof message === "string") return { line: problem(message), blocksStart: true };
+  return { line: problem("The machine's answer about Voice's model was not understood"), blocksStart: false };
+}
 function scopeKey(scope) {
   return JSON.stringify([scope.machineId, scope.sessionId]);
 }
@@ -1348,7 +1364,7 @@ function pageVisible() {
   return typeof document === "undefined" || document.visibilityState === "visible";
 }
 function createConversation(context, deps) {
-  const { html, svg } = context;
+  const { svg } = context;
   let active;
   const runs = /* @__PURE__ */ new Set();
   const icons = {
@@ -1408,6 +1424,7 @@ function createConversation(context, deps) {
   }
   function addTurn(c, turn) {
     c.turns.push(turn);
+    c.log.push({ kind: turn.role, text: turn.text });
   }
   function failSoon(c, line) {
     queueMicrotask(() => {
@@ -1453,6 +1470,7 @@ function createConversation(context, deps) {
   function writeProposal(c, words) {
     c.composer.replaceDraft(words);
     c.lastWritten = words;
+    c.log.push({ kind: "draft-written", text: words });
     c.situation = { ...c.situation, proposal: "in-draft" };
   }
   const executors = {
@@ -1508,14 +1526,16 @@ function createConversation(context, deps) {
         failSoon(c, NOT_SENT_LINE);
         return;
       }
+      const draft = c.composer.draft;
       send().then((result) => {
-        if (result === "sent") step(c, { kind: "sent" });
+        if (result === "sent") step(c, { kind: "sent" }, { sent: draft });
         else step(c, { kind: "send-refused" }, { line: SEND_REFUSALS[result] ?? NOT_SENT_LINE });
       }, (error) => {
         step(c, { kind: "send-refused" }, { line: problem(`The message was not sent: ${describeError(error)}`) });
       });
     },
-    "say-sent": (c) => {
+    "say-sent": (c, payload) => {
+      c.log.push({ kind: "sent", text: payload.sent ?? "" });
       c.proposal = void 0;
       c.situation = { ...c.situation, proposal: "none" };
       speak(c, SPOKEN[language(c)].sent);
@@ -1630,31 +1650,6 @@ function createConversation(context, deps) {
     if (c.situation.state === "confirming" && c.situation.proposal === "kept-out") return { title: "Replace the draft", icon: icons.talk, pressed: false };
     return { title: "Talk", icon: icons.talk, pressed: false };
   }
-  function openLog() {
-    const ui = context.ui;
-    const c = active;
-    if (ui === void 0 || c === void 0) return;
-    let handle;
-    const close = () => {
-      handle?.close();
-    };
-    handle = ui.showDialog({
-      label: "Voice conversation",
-      presentation: "alert",
-      content: html`<div style="display:grid;gap:10px;padding:var(--pi-space-4,12px) var(--pi-space-5,16px)">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
-          <strong>Voice conversation</strong>
-          <button type="button" aria-label="Close" title="Close" style="display:inline-grid;place-items:center;min-width:44px;min-height:44px;border:0;background:none;color:inherit;cursor:pointer" @click=${close}>${ui.renderCloseIcon?.() ?? "Close"}</button>
-        </div>
-        <p style="margin:0;color:var(--pi-muted);font-size:0.9em">Kept in this page only, until the conversation ends.</p>
-        ${c.turns.length === 0 ? html`<p style="margin:0">Nothing said yet.</p>` : html`<ol style="margin:0;padding:0;list-style:none;display:grid;gap:8px">${c.turns.map((turn) => html`<li><strong>${turn.role === "owner" ? "You" : "Voice"}:</strong> ${turn.text}</li>`)}</ol>`}
-        <button type="button" style="min-height:44px;border:1px solid var(--pi-border);border-radius:8px;background:var(--pi-surface);color:var(--pi-text);font:inherit;cursor:pointer" @click=${() => {
-        close();
-        step(c, { kind: "stop" });
-      }}>End conversation</button>
-      </div>`
-    });
-  }
   const onVisibilityChange = () => {
     if (active !== void 0) step(active, { kind: pageVisible() ? "page-visible" : "page-hidden" });
   };
@@ -1674,6 +1669,7 @@ function createConversation(context, deps) {
         composer,
         situation: { state: "off", beforeListening: "ready", proposal: "none", agentRunning: false, canSend: false, handsFree: false },
         turns: [],
+        log: [],
         sinceReply: 0,
         proposal: void 0,
         lastWritten: void 0,
@@ -1690,6 +1686,11 @@ function createConversation(context, deps) {
       active = c;
       step(c, { kind: "start" });
     },
+    end: (scope) => {
+      const c = activeFor(scope);
+      if (c !== void 0) step(c, { kind: "stop" });
+    },
+    log: (scope) => activeFor(scope)?.log,
     talk: (composer) => {
       const c = activeFor(composerScope(composer));
       if (c === void 0) return;
@@ -1723,21 +1724,100 @@ function createConversation(context, deps) {
       const c = activeFor(scope);
       if (c !== void 0) step(c, { kind: "stop" });
     },
-    action: {
-      id: "voice-conversation",
-      title: "Voice conversation",
-      description: "What was said in this page's voice conversation, and End conversation",
-      enabled: () => active !== void 0,
-      disabledReason: () => active === void 0 ? "Start a conversation from the Voice button first" : void 0,
-      run: () => {
-        openLog();
-      }
-    },
     dispose: () => {
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
       if (active !== void 0) step(active, { kind: "stop" });
     }
   };
+}
+
+// src/voicePage.ts
+var VOICE_PAGE_ID = "workspace.voice";
+var OPENED_TAG = "pi-voice-page-opened";
+function defineVoicePageOpened() {
+  if (typeof customElements === "undefined" || typeof HTMLElement === "undefined" || customElements.get(OPENED_TAG) !== void 0) return;
+  customElements.define(OPENED_TAG, class extends HTMLElement {
+    connectedCallback() {
+      this.onOpen?.();
+    }
+  });
+}
+var LOG_LABELS = {
+  owner: "You",
+  voice: "Voice",
+  "draft-written": "Draft written",
+  sent: "Sent to the agent"
+};
+function renderVoicePage(html, ui, view, actions) {
+  const button = (spec) => ui?.renderButton === void 0 ? html`<button type="button" class="own-button" ?disabled=${spec.disabled === true} @click=${spec.run}>${spec.label}</button>` : ui.renderButton(spec);
+  const statusLine = (line) => html`<p class=${line.severity === "problem" ? "line problem" : "line"} role="status">${line.text}</p>`;
+  return html`<pi-voice-page-opened .onOpen=${actions.opened}></pi-voice-page-opened>
+    <style>
+      .pi-voice-page { display: grid; gap: var(--pi-space-6, 20px); box-sizing: border-box; max-width: 720px; padding: var(--pi-space-5, 16px); color: var(--pi-text); }
+      .pi-voice-page section { display: grid; gap: var(--pi-space-3, 8px); min-width: 0; }
+      .pi-voice-page h2 { margin: 0; font-size: 1em; font-weight: 600; }
+      .pi-voice-page .note { margin: 0; color: var(--pi-muted); font-size: 0.9em; overflow-wrap: anywhere; }
+      .pi-voice-page .line { margin: 0; overflow-wrap: anywhere; }
+      .pi-voice-page .problem { color: var(--pi-danger); }
+      .pi-voice-page .actions { display: flex; flex-wrap: wrap; gap: var(--pi-space-3, 8px); }
+      .pi-voice-page .switch, .pi-voice-page .own-button { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; box-sizing: border-box; padding: 0 12px; border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-surface); color: var(--pi-text); font: inherit; text-align: left; cursor: pointer; }
+      .pi-voice-page .switch { width: 100%; }
+      .pi-voice-page .own-button:disabled { cursor: default; opacity: 0.6; }
+      .pi-voice-page fieldset { display: grid; gap: var(--pi-space-2, 6px); margin: 0; padding: 0; border: 0; min-width: 0; }
+      .pi-voice-page legend { padding: 0; margin-bottom: var(--pi-space-2, 6px); font-weight: 600; }
+      .pi-voice-page .option { display: grid; grid-template-columns: auto 1fr; align-items: start; gap: 2px 10px; min-height: 36px; box-sizing: border-box; padding: 8px 12px; border: 1px solid var(--pi-border); border-radius: 8px; cursor: pointer; }
+      .pi-voice-page .option input { margin: 3px 0 0; }
+      .pi-voice-page .option.disabled { cursor: default; color: var(--pi-muted); }
+      .pi-voice-page .option .note { grid-column: 2; }
+      .pi-voice-page .entries { display: grid; gap: var(--pi-space-3, 8px); margin: 0; padding: 0; list-style: none; }
+      .pi-voice-page .entry { box-sizing: border-box; min-width: 0; padding: var(--pi-space-3, 8px) var(--pi-space-4, 12px); border: 1px solid var(--pi-border); border-radius: var(--pi-radius-lg, 10px); white-space: pre-wrap; overflow-wrap: anywhere; }
+      .pi-voice-page .entry .who { display: block; margin-bottom: 2px; color: var(--pi-muted); font-size: 0.85em; font-weight: 600; white-space: normal; }
+      .pi-voice-page .entry.owner { background: var(--pi-msg-user-bg, var(--pi-selection-bg)); border-color: var(--pi-msg-user-border, var(--pi-accent-border)); }
+      .pi-voice-page .entry.voice { background: var(--pi-msg-assistant-bg, var(--pi-surface)); border-color: var(--pi-msg-assistant-border, var(--pi-border)); }
+      .pi-voice-page .entry.draft-written, .pi-voice-page .entry.sent { background: var(--pi-msg-system-bg, var(--pi-purple-surface)); border-color: var(--pi-msg-system-border, var(--pi-purple-border)); }
+      @media (pointer: coarse) {
+        .pi-voice-page .switch, .pi-voice-page .own-button, .pi-voice-page .option { min-height: 44px; }
+      }
+    </style>
+    <div class="pi-voice-page">
+      <section>
+        <h2>This device</h2>
+        ${view.readReplies === void 0 ? html`<p class="note">Reading replies as they end needs a newer PI WEB.</p>` : html`<button type="button" class="switch" role="switch" aria-checked=${String(view.readReplies)} @click=${actions.toggleReadReplies}>
+              <span>Read replies aloud</span><span>${view.readReplies ? "On" : "Off"}</span>
+            </button>
+            <p class="note">Each reply that ends while PI WEB is on screen, on this device only.</p>`}
+        ${view.sessionOnScreen ? html`<div class="actions">${view.reading.active ? button({ label: "Stop reading", run: actions.stopReading }) : button({ label: "Read the last reply", run: actions.readLastReply })}</div>` : null}
+        ${view.reading.line === void 0 ? null : statusLine(view.reading.line)}
+        <p class="note">${view.engineLine}</p>
+      </section>
+      <section>
+        <h2>Conversation</h2>
+        ${view.model === void 0 ? null : statusLine(view.model)}
+        ${view.conversation.kind === "unavailable" ? statusLine(view.conversation.line) : html`<fieldset>
+              <legend>Send mode</legend>
+              <label class="option"><input type="radio" name="pi-voice-send-mode" checked><span>Draft</span>
+                <span class="note">Voice writes what you agree on into the draft; you send it with Send, or by saying "send it" (发送).</span></label>
+              <label class="option disabled"><input type="radio" name="pi-voice-send-mode" disabled><span>Auto send</span>
+                <span class="note">Voice may also send the draft when you agree. Needs a newer PI WEB.</span></label>
+            </fieldset>
+            <div class="actions">${view.conversation.kind === "on" ? button({ label: "End conversation", run: actions.end }) : button({ label: "Start conversation", primary: true, disabled: !view.conversation.canStart, run: actions.start })}</div>
+            ${view.conversation.kind === "off" && view.conversation.why !== void 0 ? html`<p class="note">${view.conversation.why}</p>` : null}
+            ${view.conversation.kind === "on" && view.conversation.state !== void 0 ? statusLine(view.conversation.state) : null}
+            <p class="note">A model reports each reply and talks it over with you; what you agree on becomes the draft. During a conversation the Voice button in the composer is Talk.</p>`}
+      </section>
+      <section>
+        <h2>Preview</h2>
+        ${view.log === void 0 || view.log.length === 0 ? html`<p class="line">Nothing said yet.</p>` : html`<ol class="entries">${view.log.map((entry) => html`<li class=${`entry ${entry.kind}`}><span class="who">${LOG_LABELS[entry.kind]}</span>${entry.text}</li>`)}</ol>`}
+        <p class="note">Kept in this page only, until the conversation ends.</p>
+      </section>
+      ${view.handsFree === void 0 ? null : html`<section>
+            <h2>Hands-free</h2>
+            <button type="button" class="switch" role="switch" aria-checked=${String(view.handsFree)} @click=${actions.toggleHandsFree}>
+              <span>Hands-free conversation</span><span>${view.handsFree ? "On" : "Off"}</span>
+            </button>
+            <p class="note">The microphone stays open while Voice speaks, so you can cut in by voice, and listens again after it; on this device only.</p>
+          </section>`}
+    </div>`;
 }
 
 // src/lib/handsFree.ts
@@ -1931,6 +2011,9 @@ function createReadAloud(context, deps) {
   let ownMachineId;
   let onScreen;
   let redrawComposer;
+  let redrawPage;
+  let composerOnScreen;
+  let model;
   let audio;
   const cwds = /* @__PURE__ */ new Map();
   const azure = createAzureSpeechEngine({
@@ -1948,9 +2031,9 @@ function createReadAloud(context, deps) {
     engine: () => engine() ?? speechless,
     maxChars: () => deps.settings().maxChars,
     onChange: () => {
-      redrawComposer?.();
+      redraw();
     },
-    describeError: (error) => context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error))
+    describeError
   });
   const conversation = createConversation(context, {
     player,
@@ -1962,9 +2045,13 @@ function createReadAloud(context, deps) {
     handsFree: () => handsFreeOfferedHere() && switchOn(HANDS_FREE_KEY),
     boardStreaming: (scope) => context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.streaming,
     redraw: () => {
-      redrawComposer?.();
+      redraw();
     }
   });
+  function redraw() {
+    redrawComposer?.();
+    redrawPage?.();
+  }
   function rememberCwd(scope, cwd) {
     if (cwd !== void 0 && cwd !== "") cwds.set(scopeKey2(scope), cwd);
   }
@@ -1975,7 +2062,10 @@ function createReadAloud(context, deps) {
     redrawComposer = composer2.requestUpdate;
     ownMachineId ??= composer2.machineId;
     const scope = composerScope2(composer2);
-    if (scope !== void 0 && composer2.signal?.aborted !== true) onScreen = scope;
+    if (scope !== void 0 && composer2.signal?.aborted !== true) {
+      onScreen = scope;
+      composerOnScreen = composer2;
+    }
   }
   async function latestReplyWords(scope, cwd) {
     if (cwd === void 0) return { kind: "notice", line: NO_CWD_LINE2 };
@@ -2050,9 +2140,9 @@ function createReadAloud(context, deps) {
       const state = target.querySelector("[data-switch-state]");
       if (state !== null) state.textContent = on ? "On" : "Off";
     }
-    redrawComposer?.();
+    redraw();
   }
-  function openDialog(composerContext, scope) {
+  function openDialog(scope) {
     const ui = context.ui;
     if (ui === void 0) return;
     let handle;
@@ -2080,17 +2170,7 @@ function createReadAloud(context, deps) {
         close();
         readLastReply(scope, cwd);
       }}>Read the last reply</button>`}
-        ${scope === void 0 || !conversation.offered() ? null : html`<button type="button" style=${ROW_STYLE} @click=${() => {
-        close();
-        conversation.start(composerContext, scope, cwd);
-      }}>Start conversation</button>
-            <p style=${NOTE_STYLE}>A model reports each reply and talks it over with you; what you agree on becomes the draft, and you send it.</p>`}
-        ${scope === void 0 || !conversation.offered() || !handsFreeOfferedHere() ? null : html`<button type="button" role="switch" aria-checked=${String(switchOn(HANDS_FREE_KEY))} style=${ROW_STYLE} @click=${(event) => {
-        toggleSwitch(HANDS_FREE_KEY, event);
-      }}>
-              <span>Hands-free conversation</span><span data-switch-state>${switchOn(HANDS_FREE_KEY) ? "On" : "Off"}</span>
-            </button>
-            <p style=${NOTE_STYLE}>The microphone stays open while Voice speaks, so you can cut in by voice, and listens again after it; on this device only.</p>`}
+        ${conversation.offered() ? html`<p style=${NOTE_STYLE}>Conversation is on the Voice page in Go to.</p>` : null}
       </div>`
     });
   }
@@ -2127,7 +2207,9 @@ function createReadAloud(context, deps) {
       engine()?.unlock();
       const wasReading = player.isReading(scope);
       player.voiceTapped();
-      if (!wasReading) openDialog(composerContext, scope);
+      if (wasReading) return;
+      if (context.openPage === void 0) openDialog(scope);
+      else context.openPage(`${context.runtimePluginId}:${VOICE_PAGE_ID}`);
     }
   };
   function rowScope(row) {
@@ -2157,10 +2239,92 @@ function createReadAloud(context, deps) {
       player.read({ scope: rowScope(row), source: rowSource(row), words: () => Promise.resolve({ kind: "speak", text }), onChange: row.requestUpdate });
     }
   };
+  function askModel() {
+    const call = context.callOperation;
+    if (call === void 0) return;
+    model = { line: { text: "Checking which model Voice may use\u2026", severity: "info" }, blocksStart: false };
+    call("conversation.status").then((answer) => {
+      model = modelReadiness(answer);
+    }, (error) => {
+      model = { line: { text: `Could not ask this machine which model Voice may use: ${describeError(error)}`, severity: "problem" }, blocksStart: false };
+    }).finally(redraw);
+  }
+  function describeError(error) {
+    return context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error));
+  }
+  function pageConversation(scope) {
+    if (scope === void 0) return { kind: "unavailable", line: { text: "Open a session to talk it over with Voice.", severity: "info" } };
+    if (!deps.dictation.offered()) return { kind: "unavailable", line: { text: "Conversation listens through dictation, which is not configured for Voice (plugins.voice.settings.endpoint).", severity: "problem" } };
+    if (!conversation.offered()) return { kind: "unavailable", line: { text: "Conversation needs a newer PI WEB.", severity: "problem" } };
+    if (conversation.isOn(scope)) return { kind: "on", state: conversation.status(scope) };
+    if (model?.blocksStart === true) return { kind: "off", canStart: false, why: void 0 };
+    if (!sameScope(composerOnScreen === void 0 ? void 0 : composerScope2(composerOnScreen), scope)) {
+      return { kind: "off", canStart: false, why: "Conversation writes into this session's composer; open its chat first." };
+    }
+    return { kind: "off", canStart: true, why: void 0 };
+  }
+  function pageScope(panel) {
+    const session = panel.state?.selectedSession;
+    if (session?.id === void 0) return { scope: void 0, cwd: void 0 };
+    const scope = { machineId: panel.machine.id, sessionId: session.id };
+    rememberCwd(scope, session.cwd);
+    return { scope, cwd: cwdOf(scope) };
+  }
+  defineVoicePageOpened();
+  const page = {
+    id: VOICE_PAGE_ID,
+    title: "Voice",
+    icon: icons.rowSpeaker,
+    order: 70,
+    render: (panel) => {
+      redrawPage = () => {
+        panel.host.requestRender();
+      };
+      ownMachineId ??= panel.machine.id;
+      const { scope, cwd } = pageScope(panel);
+      const conversationView = pageConversation(scope);
+      const view = {
+        sessionOnScreen: scope !== void 0,
+        engineLine: engineLabel(),
+        reading: conversation.isOn(scope) ? { active: false, line: void 0 } : { active: player.isReading(scope), line: player.status(scope) },
+        readReplies: context.sessions === void 0 ? void 0 : readRepliesOn(),
+        model: conversationView.kind === "unavailable" ? void 0 : model?.line,
+        conversation: conversationView,
+        log: conversation.log(scope),
+        handsFree: conversationView.kind !== "unavailable" && handsFreeOfferedHere() ? switchOn(HANDS_FREE_KEY) : void 0
+      };
+      return renderVoicePage(html, context.ui, view, {
+        opened: askModel,
+        toggleReadReplies: () => {
+          storeSwitch(READ_REPLIES_KEY, !readRepliesOn());
+          redraw();
+        },
+        readLastReply: () => {
+          engine()?.unlock();
+          if (scope !== void 0) readLastReply(scope, cwd);
+        },
+        start: () => {
+          const composerContext = composerOnScreen;
+          if (scope === void 0 || composerContext === void 0 || !sameScope(composerScope2(composerContext), scope)) return;
+          conversation.start(composerContext, scope, cwd);
+        },
+        stopReading: () => {
+          player.voiceTapped();
+        },
+        end: () => {
+          conversation.end(scope);
+        },
+        toggleHandsFree: () => {
+          storeSwitch(HANDS_FREE_KEY, !switchOn(HANDS_FREE_KEY));
+          redraw();
+        }
+      });
+    }
+  };
   return {
     composer,
     messageAction,
-    actions: [conversation.action],
+    page,
     micOpened: () => {
       player.micOpened();
     },
@@ -2267,7 +2431,7 @@ var plugin = {
           }
         }, readAloud.composer],
         messageActions: [readAloud.messageAction],
-        actions: readAloud.actions
+        workspacePanels: [readAloud.page]
       },
       dispose: () => {
         unsubscribe?.();

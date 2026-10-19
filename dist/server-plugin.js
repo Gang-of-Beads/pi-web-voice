@@ -207,6 +207,17 @@ function parseAuxReply(text) {
   const draft = nonEmptyString2(field2(parsed, "draft"));
   return draft === void 0 ? { speak, intent: "answer" } : { speak, intent, draft };
 }
+async function conversationStatus(deps) {
+  const { settings, models } = deps;
+  if (settings.kind === "invalid") return { kind: "misconfigured", message: settings.message };
+  if (models === void 0) return { kind: "no-grant" };
+  const granted = await models.list();
+  const model = settings.model ?? granted[0]?.model;
+  if (model === void 0) return { kind: "no-grant" };
+  const state = granted.find((entry) => entry.model === model)?.state;
+  if (state === void 0) return { kind: "refused", model, reason: "not-granted" };
+  return state === "ready" ? { kind: "ready", model, reasoning: settings.reasoning } : { kind: "refused", model, reason: state };
+}
 async function grantedModel(models, configured) {
   if (configured !== void 0) return configured;
   return (await models.list())[0]?.model;
@@ -306,7 +317,8 @@ var plugin = {
         },
         "reply.latest": async (input) => ({ ...await readLatestReply(context.ports?.sessionTranscripts, parseLatestReplyInput(input)) }),
         "conversation.brief": async (input, { signal }) => conversationAnswerJson(await answerConversation(conversationDeps, parseConversationRequest(input, "brief"), signal)),
-        "conversation.turn": async (input, { signal }) => conversationAnswerJson(await answerConversation(conversationDeps, parseConversationRequest(input, "turn"), signal))
+        "conversation.turn": async (input, { signal }) => conversationAnswerJson(await answerConversation(conversationDeps, parseConversationRequest(input, "turn"), signal)),
+        "conversation.status": async () => conversationAnswerJson(await conversationStatus(conversationDeps))
       },
       health: () => health
     };

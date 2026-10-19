@@ -1,6 +1,6 @@
-import type { JsonValue, PluginModelPort, PluginModelReply, SessionTranscriptPort } from "@gang-of-beads/pi-web-plugin-api/server-plugin-api";
+import type { JsonValue, PluginGrantedModelState, PluginModelPort, PluginModelReply, SessionTranscriptPort } from "@gang-of-beads/pi-web-plugin-api/server-plugin-api";
 import type { AuxIntent } from "../lib/conversationStep.js";
-import type { ConversationSettings } from "../voiceSettings.js";
+import type { ConversationReasoning, ConversationSettings } from "../voiceSettings.js";
 import { latestReplyText, messageText, readLastPage } from "./latestReply.js";
 
 /**
@@ -160,6 +160,32 @@ export function parseAuxReply(text: string): AuxReply {
   return draft === undefined ? { speak, intent: "answer" } : { speak, intent, draft };
 }
 
+/**
+ * Whether conversation mode has a model it can call, for the Voice page's
+ * model line: the configured model (else the grant's first) and its state on
+ * this machine. No model call is made.
+ */
+export type ConversationStatus =
+  | { readonly kind: "ready"; readonly model: string; readonly reasoning: ConversationReasoning }
+  | { readonly kind: "no-grant" }
+  | { readonly kind: "refused"; readonly model: string; readonly reason: "not-granted" | Exclude<PluginGrantedModelState, "ready"> }
+  | { readonly kind: "misconfigured"; readonly message: string };
+
+export async function conversationStatus(deps: {
+  readonly models: PluginModelPort | undefined;
+  readonly settings: ConversationSettings;
+}): Promise<ConversationStatus> {
+  const { settings, models } = deps;
+  if (settings.kind === "invalid") return { kind: "misconfigured", message: settings.message };
+  if (models === undefined) return { kind: "no-grant" };
+  const granted = await models.list();
+  const model = settings.model ?? granted[0]?.model;
+  if (model === undefined) return { kind: "no-grant" };
+  const state = granted.find((entry) => entry.model === model)?.state;
+  if (state === undefined) return { kind: "refused", model, reason: "not-granted" };
+  return state === "ready" ? { kind: "ready", model, reasoning: settings.reasoning } : { kind: "refused", model, reason: state };
+}
+
 async function grantedModel(models: PluginModelPort, configured: string | undefined): Promise<string | undefined> {
   if (configured !== undefined) return configured;
   return (await models.list())[0]?.model;
@@ -192,7 +218,7 @@ export async function answerConversation(deps: {
   return { kind: "answered", ...parseAuxReply(reply.text) };
 }
 
-/** An answer as the operation's JSON. */
-export function conversationAnswerJson(answer: ConversationAnswer): JsonValue {
+/** An answer or a status as the operation's JSON. */
+export function conversationAnswerJson(answer: ConversationAnswer | ConversationStatus): JsonValue {
   return { ...answer };
 }

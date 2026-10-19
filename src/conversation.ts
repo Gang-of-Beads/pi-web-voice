@@ -1,4 +1,4 @@
-import type { ComposerRuntimeContext, ComposerStatusLine, ContributionPresentation, PluginAction, PluginActivationContext, PluginDialogHandle, SessionRunOutcome } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
+import type { ComposerRuntimeContext, ComposerStatusLine, ContributionPresentation, PluginActivationContext, SessionRunOutcome } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
 import { conversationStep, isSpokenYes, micWanted, proposalPlacement, type AuxIntent, type ConversationEffect, type ConversationEvent, type ConversationSituation } from "./lib/conversationStep.js";
 import { sameScope, type ReadAloudPlayer, type ReadingSource, type SpeechScope } from "./lib/readAloudPlayer.js";
 import { runFailedSentence, speechLanguage, type SpeechLanguage } from "./lib/speakableText.js";
@@ -17,17 +17,27 @@ import type { ConversationTurn } from "./server/conversation.js";
  * `send()`), and the host marks the message as sent with Voice. The model only
  * proposes; it never sends.
  *
- * One conversation per page, for the session on screen. Its turns live only in
- * this page while the mode is on: leaving the session or ending the mode drops
- * them. Every event goes through `conversationStep`; each effect has one
- * executor here.
+ * One conversation per page, for the session on screen. Its turns and what it
+ * wrote or sent (the Voice page's preview) live only in this page while the
+ * mode is on: leaving the session or ending the mode drops them; closing the
+ * Voice page does not. Every event goes through `conversationStep`; each
+ * effect has one executor here.
  */
 
+/** One entry of the Voice page's preview: what was said, and what Voice wrote into the draft or sent. */
+export interface ConversationLogEntry {
+  readonly kind: "owner" | "voice" | "draft-written" | "sent";
+  readonly text: string;
+}
+
 export interface Conversation {
-  /** Whether the Voice dialog offers "Start conversation" on this page. */
+  /** Whether this page can hold a conversation at all (the host's members and dictation to listen with). */
   offered(): boolean;
   isOn(scope: SpeechScope | undefined): boolean;
   start(composer: ComposerRuntimeContext, scope: SpeechScope, cwd: string | undefined): void;
+  end(scope: SpeechScope | undefined): void;
+  /** The preview of the conversation on this session, oldest first; undefined when none is on. */
+  log(scope: SpeechScope | undefined): readonly ConversationLogEntry[] | undefined;
   /** The Voice control while the mode is on. */
   talk(composer: ComposerRuntimeContext): void;
   /** Keep the newest composer context for the conversation's session (its draft, its write paths). */
@@ -37,7 +47,6 @@ export interface Conversation {
   runStarted(scope: SpeechScope): void;
   runEnded(scope: SpeechScope, outcome: SessionRunOutcome): void;
   sessionLeft(scope: SpeechScope): void;
-  readonly action: PluginAction;
   dispose(): void;
 }
 
@@ -64,8 +73,10 @@ interface ActiveConversation {
   readonly cwd: string | undefined;
   composer: ComposerRuntimeContext;
   situation: ConversationSituation;
-  /** Every turn while the mode is on, for the log. */
+  /** Every turn while the mode is on. */
   readonly turns: ConversationTurn[];
+  /** The turns, the drafts written and the sends, for the Voice page's preview. */
+  readonly log: ConversationLogEntry[];
   /** Where the turns since the last reply begin: those go to the model. */
   sinceReply: number;
   /** The open proposal's words. */
@@ -89,6 +100,8 @@ interface StepPayload {
   readonly outcome?: SessionRunOutcome;
   readonly utterance?: string;
   readonly line?: ComposerStatusLine;
+  /** The draft the composer was asked to send. */
+  readonly sent?: string;
 }
 
 const CONVERSATION_SOURCE: ReadingSource = { kind: "conversation" };
@@ -181,6 +194,32 @@ function answerEvent(answer: unknown): { readonly event: ConversationEvent; read
   return failed(problem("The machine's answer about the conversation was not understood"));
 }
 
+/** The Voice page's model line, and whether Start conversation waits for a change in config. */
+export interface ModelReadiness {
+  readonly line: ComposerStatusLine;
+  readonly blocksStart: boolean;
+}
+
+/** Refusals only the owner's config can lift; a machine still starting, or a reason newer than this plugin, lets Start try. */
+const CONFIG_REFUSALS: readonly string[] = ["not-granted", "unknown-model", "no-auth"];
+
+/** What `conversation.status` (server/conversation.ts `ConversationStatus`) answered, read defensively, as the page says it. */
+export function modelReadiness(answer: unknown): ModelReadiness {
+  const kind = field(answer, "kind");
+  const model = field(answer, "model");
+  const name = typeof model === "string" ? model : "";
+  const reasoning = field(answer, "reasoning");
+  if (kind === "ready") return { line: info(`Model: ${name}, reasoning ${typeof reasoning === "string" ? reasoning : "off"}`), blocksStart: false };
+  if (kind === "no-grant") return { line: problem("No model is granted to Voice. Add plugins.voice.models in config."), blocksStart: true };
+  const reason = field(answer, "reason");
+  if (kind === "refused" && typeof reason === "string") {
+    return { line: problem(REFUSALS[reason]?.(name) ?? `The model ${name} cannot be called on this machine now (${reason})`), blocksStart: CONFIG_REFUSALS.includes(reason) };
+  }
+  const message = field(answer, "message");
+  if (kind === "misconfigured" && typeof message === "string") return { line: problem(message), blocksStart: true };
+  return { line: problem("The machine's answer about Voice's model was not understood"), blocksStart: false };
+}
+
 function scopeKey(scope: SpeechScope): string {
   return JSON.stringify([scope.machineId, scope.sessionId]);
 }
@@ -199,7 +238,7 @@ function pageVisible(): boolean {
 }
 
 export function createConversation(context: PluginActivationContext, deps: ConversationDeps): Conversation {
-  const { html, svg } = context;
+  const { svg } = context;
   let active: ActiveConversation | undefined;
   const runs = new Set<string>();
 
@@ -269,6 +308,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
 
   function addTurn(c: ActiveConversation, turn: ConversationTurn): void {
     c.turns.push(turn);
+    c.log.push({ kind: turn.role, text: turn.text });
   }
 
   function failSoon(c: ActiveConversation, line: ComposerStatusLine): void {
@@ -316,6 +356,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
   function writeProposal(c: ActiveConversation, words: string): void {
     c.composer.replaceDraft(words);
     c.lastWritten = words;
+    c.log.push({ kind: "draft-written", text: words });
     c.situation = { ...c.situation, proposal: "in-draft" };
   }
 
@@ -366,14 +407,16 @@ export function createConversation(context: PluginActivationContext, deps: Conve
         failSoon(c, NOT_SENT_LINE);
         return;
       }
+      const draft = c.composer.draft;
       send().then((result) => {
-        if (result === "sent") step(c, { kind: "sent" });
+        if (result === "sent") step(c, { kind: "sent" }, { sent: draft });
         else step(c, { kind: "send-refused" }, { line: SEND_REFUSALS[result] ?? NOT_SENT_LINE });
       }, (error: unknown) => {
         step(c, { kind: "send-refused" }, { line: problem(`The message was not sent: ${describeError(error)}`) });
       });
     },
-    "say-sent": (c) => {
+    "say-sent": (c, payload) => {
+      c.log.push({ kind: "sent", text: payload.sent ?? "" });
       c.proposal = undefined;
       c.situation = { ...c.situation, proposal: "none" };
       speak(c, SPOKEN[language(c)].sent);
@@ -481,29 +524,6 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     return { title: "Talk", icon: icons.talk, pressed: false };
   }
 
-  function openLog(): void {
-    const ui = context.ui;
-    const c = active;
-    if (ui === undefined || c === undefined) return;
-    let handle: PluginDialogHandle | undefined;
-    const close = (): void => { handle?.close(); };
-    handle = ui.showDialog({
-      label: "Voice conversation",
-      presentation: "alert",
-      content: html`<div style="display:grid;gap:10px;padding:var(--pi-space-4,12px) var(--pi-space-5,16px)">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
-          <strong>Voice conversation</strong>
-          <button type="button" aria-label="Close" title="Close" style="display:inline-grid;place-items:center;min-width:44px;min-height:44px;border:0;background:none;color:inherit;cursor:pointer" @click=${close}>${ui.renderCloseIcon?.() ?? "Close"}</button>
-        </div>
-        <p style="margin:0;color:var(--pi-muted);font-size:0.9em">Kept in this page only, until the conversation ends.</p>
-        ${c.turns.length === 0
-          ? html`<p style="margin:0">Nothing said yet.</p>`
-          : html`<ol style="margin:0;padding:0;list-style:none;display:grid;gap:8px">${c.turns.map((turn) => html`<li><strong>${turn.role === "owner" ? "You" : "Voice"}:</strong> ${turn.text}</li>`)}</ol>`}
-        <button type="button" style="min-height:44px;border:1px solid var(--pi-border);border-radius:8px;background:var(--pi-surface);color:var(--pi-text);font:inherit;cursor:pointer" @click=${() => { close(); step(c, { kind: "stop" }); }}>End conversation</button>
-      </div>`,
-    });
-  }
-
   const onVisibilityChange = (): void => {
     if (active !== undefined) step(active, { kind: pageVisible() ? "page-visible" : "page-hidden" });
   };
@@ -525,6 +545,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
         composer,
         situation: { state: "off", beforeListening: "ready", proposal: "none", agentRunning: false, canSend: false, handsFree: false },
         turns: [],
+        log: [],
         sinceReply: 0,
         proposal: undefined,
         lastWritten: undefined,
@@ -541,6 +562,11 @@ export function createConversation(context: PluginActivationContext, deps: Conve
       active = c;
       step(c, { kind: "start" });
     },
+    end: (scope) => {
+      const c = activeFor(scope);
+      if (c !== undefined) step(c, { kind: "stop" });
+    },
+    log: (scope) => activeFor(scope)?.log,
     talk: (composer) => {
       const c = activeFor(composerScope(composer));
       if (c === undefined) return;
@@ -573,14 +599,6 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     sessionLeft: (scope) => {
       const c = activeFor(scope);
       if (c !== undefined) step(c, { kind: "stop" });
-    },
-    action: {
-      id: "voice-conversation",
-      title: "Voice conversation",
-      description: "What was said in this page's voice conversation, and End conversation",
-      enabled: () => active !== undefined,
-      disabledReason: () => (active === undefined ? "Start a conversation from the Voice button first" : undefined),
-      run: () => { openLog(); },
     },
     dispose: () => {
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);

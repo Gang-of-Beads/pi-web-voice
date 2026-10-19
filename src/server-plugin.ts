@@ -1,7 +1,7 @@
 import type { JsonValue, PiWebServerPlugin, ServerPluginHealth } from "@gang-of-beads/pi-web-plugin-api/server-plugin-api";
 import { createAzureSpeechTokenService, resolveAzureSpeechKey, type AzureSpeechKeySource } from "./server/azureSpeechToken.js";
 import { parseLatestReplyInput, readLatestReply } from "./server/latestReply.js";
-import { answerConversation, conversationAnswerJson, parseConversationRequest } from "./server/conversation.js";
+import { answerConversation, conversationAnswerJson, conversationStatus, parseConversationRequest } from "./server/conversation.js";
 import { parseConversationSettings, type ConversationSettings } from "./voiceSettings.js";
 
 /**
@@ -23,7 +23,9 @@ import { parseConversationSettings, type ConversationSettings } from "./voiceSet
  *
  * Conversation mode's `conversation.brief` and `conversation.turn` ask the
  * model the owner granted Voice (`plugins.voice.models`) through the host's
- * model port; the page never sees a key or a transcript.
+ * model port; the page never sees a key or a transcript. `conversation.status`
+ * tells the Voice page which model that is and whether it can be called,
+ * without calling it.
  */
 
 const PRIVATE_KEY_PATH = "plugins.voice.serverSettings.azureSpeech.key";
@@ -85,6 +87,7 @@ const plugin: PiWebServerPlugin = {
         "reply.latest": async (input): Promise<JsonValue> => ({ ...await readLatestReply(context.ports?.sessionTranscripts, parseLatestReplyInput(input)) }),
         "conversation.brief": async (input, { signal }): Promise<JsonValue> => conversationAnswerJson(await answerConversation(conversationDeps, parseConversationRequest(input, "brief"), signal)),
         "conversation.turn": async (input, { signal }): Promise<JsonValue> => conversationAnswerJson(await answerConversation(conversationDeps, parseConversationRequest(input, "turn"), signal)),
+        "conversation.status": async (): Promise<JsonValue> => conversationAnswerJson(await conversationStatus(conversationDeps)),
       },
       health: () => health,
     };
