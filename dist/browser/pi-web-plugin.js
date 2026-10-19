@@ -1329,6 +1329,16 @@ var IGNORED_REASONS = {
   "unreadable-arguments": "its arguments could not be read"
 };
 var KEPT_OUT_NOT_SENT = "send_draft: not sent, because the draft holds text you typed.";
+var TOOL_OUTCOMES = {
+  written: "set_draft: the draft was written.",
+  keptOut: "set_draft: your draft was not written, because the composer holds the owner's own text; Voice told them to tap Voice to replace it with yours.",
+  keptOutNotSent: "send_draft: nothing was sent, because the draft holds the owner's own text.",
+  keptWritten: "The owner tapped Voice, and your draft was written.",
+  noSend: "Nothing was sent: Voice cannot press Send here; the owner was told to tap Send.",
+  sent: (text) => `Sent to the agent: ${text}`,
+  refused: (line) => `Send refused: ${line.text}.`,
+  ignored: (line) => `Tool call ignored: ${line}`
+};
 function field(value, key) {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
 }
@@ -1496,12 +1506,16 @@ function createConversation(context, deps) {
       cwd: c.cwd,
       turns: c.turns.slice(c.sinceReply).map((turn) => ({ role: turn.role, text: turn.text })),
       draft: c.composer.draft,
-      ...utterance === void 0 ? {} : { utterance, sendMode: deps.sendMode() }
+      ...utterance === void 0 ? {} : { utterance, sendMode: deps.sendMode(), toolOutcomes: c.toolOutcomes }
     };
+    c.toolOutcomes = [];
     call(operation, input).then((answer) => {
       if (controller.signal.aborted) return;
       c.aux = void 0;
-      for (const line of ignoredLines(answer)) c.log.push({ kind: "ignored", text: line });
+      for (const line of ignoredLines(answer)) {
+        c.log.push({ kind: "ignored", text: line });
+        c.toolOutcomes.push(TOOL_OUTCOMES.ignored(line));
+      }
       const { event, payload } = answerEvent(answer, () => proposalPlacement(c.composer.draft, c.lastWritten));
       step(c, event, payload);
     }, (error) => {
@@ -1521,24 +1535,30 @@ function createConversation(context, deps) {
     c.log.push({ kind: "draft-written", text: words });
     c.situation = { ...c.situation, proposal: "in-draft" };
   }
+  function refuseSend(c, line) {
+    c.toolOutcomes.push(TOOL_OUTCOMES.refused(line));
+    step(c, { kind: "send-refused" }, { line });
+  }
   function placeProposal(c, payload) {
     const words = payload.answer?.draft ?? "";
     c.proposal = words;
     if (payload.placement === "in-draft") writeProposal(c, words);
     else c.situation = { ...c.situation, proposal: "kept-out" };
+    c.toolOutcomes.push(payload.placement === "in-draft" ? TOOL_OUTCOMES.written : TOOL_OUTCOMES.keptOut);
     addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
   }
   function sendDraft(c, sent, payload) {
     const send = c.composer.send;
     if (send === void 0) {
+      c.toolOutcomes.push(TOOL_OUTCOMES.refused(NOT_SENT_LINE));
       failSoon(c, NOT_SENT_LINE);
       return;
     }
     send().then((result) => {
       if (result === "sent") step(c, { kind: "sent" }, { sent, ...payload.answer === void 0 ? {} : { answer: payload.answer } });
-      else step(c, { kind: "send-refused" }, { line: SEND_REFUSALS[result] ?? NOT_SENT_LINE });
+      else refuseSend(c, SEND_REFUSALS[result] ?? NOT_SENT_LINE);
     }, (error) => {
-      step(c, { kind: "send-refused" }, { line: problem(`The message was not sent: ${describeError(error)}`) });
+      refuseSend(c, problem(`The message was not sent: ${describeError(error)}`));
     });
   }
   function spokenWith(payload, ...lines) {
@@ -1566,11 +1586,13 @@ function createConversation(context, deps) {
     },
     "propose-tap-send": (c, payload) => {
       placeProposal(c, payload);
+      c.toolOutcomes.push(TOOL_OUTCOMES.noSend);
       speak(c, spokenWith(payload, SPOKEN[language(c)].tapSend));
     },
     "keep-out-not-sent": (c, payload) => {
       placeProposal(c, payload);
       c.log.push({ kind: "ignored", text: KEPT_OUT_NOT_SENT });
+      c.toolOutcomes.push(TOOL_OUTCOMES.keptOutNotSent);
       speak(c, spokenWith(payload, SPOKEN[language(c)].draftKept, SPOKEN[language(c)].notSent));
     },
     listen: (c) => {
@@ -1586,7 +1608,9 @@ function createConversation(context, deps) {
       addTurn(c, { role: "owner", text: utterance });
     },
     "write-kept-proposal": (c) => {
-      if (c.proposal !== void 0) writeProposal(c, c.proposal);
+      if (c.proposal === void 0) return;
+      writeProposal(c, c.proposal);
+      c.toolOutcomes.push(TOOL_OUTCOMES.keptWritten);
     },
     "proposal-sent": (c) => {
       stopSpeech(c);
@@ -1600,6 +1624,7 @@ function createConversation(context, deps) {
     "say-sent": (c, payload) => {
       const sent = payload.sent ?? "";
       c.log.push({ kind: "sent", text: sent });
+      c.toolOutcomes.push(TOOL_OUTCOMES.sent(sent));
       c.proposal = void 0;
       c.situation = { ...c.situation, proposal: "none" };
       speak(c, spokenWith(payload, SPOKEN[language(c)].sent));
@@ -1607,6 +1632,7 @@ function createConversation(context, deps) {
     },
     "say-tap-send": (c, payload) => {
       addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
+      c.toolOutcomes.push(TOOL_OUTCOMES.noSend);
       speak(c, spokenWith(payload, SPOKEN[language(c)].tapSend));
     },
     "report-nothing": (c) => {
@@ -1739,6 +1765,7 @@ function createConversation(context, deps) {
         sinceReply: 0,
         proposal: void 0,
         lastWritten: void 0,
+        toolOutcomes: [],
         failure: void 0,
         note: void 0,
         speech: void 0,

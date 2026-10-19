@@ -114,7 +114,7 @@ The page's **Conversation** section says which model talks ("Model: provider/mod
 
 The **Preview** section lists the conversation like the chat: what you said (**You**), Voice's replies (**Voice**), each **Draft written**, each draft Voice **Sent to the agent**, and each of the model's tool calls Voice did not act on (**Tool call ignored**, with why: wrong arguments, called twice, or a tool this send mode does not offer). It is kept only in this browser page, until the conversation ends: ending it, or switching to another session, drops it. Closing the Voice page does not end the conversation; go back to the chat and use **Talk**.
 
-The model sees the session's last instruction, the agent's final reply, what was said since that reply (at most ten turns), and the current draft; not tool output or earlier turns. Its words are spoken as they come; it writes or sends only through its tools, and Voice checks every call's arguments before acting on it.
+The model sees the session's last instruction, the agent's final reply, what was said since that reply (at most ten turns), the current draft, and what came of its own tool calls in its last answer (the draft written or kept out, what was sent, a send refused, a call ignored); not the agent's tool output or earlier turns. Its words are spoken as they come; it writes or sends only through its tools, and Voice checks every call's arguments before acting on it.
 
 Grant Voice a model in the machine's config, next to `settings` (a cheap model without reasoning is enough), then restart the session daemon:
 

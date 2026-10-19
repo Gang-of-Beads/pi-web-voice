@@ -134,6 +134,7 @@ var CONVERSATION_SYSTEM_PROMPT = [
 var BRIEF_TASK = "The agent's run has ended. Report its final reply to the owner.";
 var TURN_TASK = "The owner is talking with you about this reply.";
 var MAX_TURNS = 10;
+var MAX_TOOL_OUTCOMES = 10;
 var MAX_ANSWER_TOKENS = 400;
 var SET_DRAFT_TOOL = {
   name: "set_draft",
@@ -180,7 +181,10 @@ function parseConversationRequest(input, operation) {
   const rawMode = field2(input, "sendMode") ?? "draft";
   const sendMode = SEND_MODES.find((mode) => mode === rawMode);
   if (sendMode === void 0) throw new Error(`conversation.${operation} needs sendMode draft or auto.`);
-  return { id, cwd, turns: turns.slice(-MAX_TURNS), draft, utterance: operation === "turn" ? utterance : void 0, sendMode };
+  const rawOutcomes = field2(input, "toolOutcomes") ?? [];
+  if (!Array.isArray(rawOutcomes) || rawOutcomes.some((line) => typeof line !== "string")) throw new Error(`conversation.${operation} needs toolOutcomes as a list of text.`);
+  const toolOutcomes = operation === "turn" ? rawOutcomes.flatMap((line) => line.trim() === "" ? [] : [line.trim()]).slice(0, MAX_TOOL_OUTCOMES) : [];
+  return { id, cwd, turns: turns.slice(-MAX_TURNS), draft, utterance: operation === "turn" ? utterance : void 0, sendMode, toolOutcomes };
 }
 function latestExchange(messages) {
   const reply = latestReplyText(messages);
@@ -199,6 +203,7 @@ function conversationMessages(request, exchange) {
     quoted("The owner's last instruction to the agent:", exchange.instruction, "(none)"),
     quoted("The agent's final reply:", exchange.reply, "(the agent has not replied with text)"),
     quoted("The draft in the owner's composer:", request.draft, "(empty)"),
+    ...request.toolOutcomes.length === 0 ? [] : [["What Voice did with your last answer:", ...request.toolOutcomes.map((line) => `- ${line}`)].join("\n")],
     request.utterance === void 0 ? BRIEF_TASK : TURN_TASK
   ].join("\n\n");
   const spoken = request.turns.filter((turn) => turn.text.trim() !== "").map((turn) => ({ role: turn.role === "owner" ? "user" : "assistant", text: turn.text }));

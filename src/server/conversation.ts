@@ -31,6 +31,7 @@ export const CONVERSATION_SYSTEM_PROMPT = [
 const BRIEF_TASK = "The agent's run has ended. Report its final reply to the owner.";
 const TURN_TASK = "The owner is talking with you about this reply.";
 const MAX_TURNS = 10;
+const MAX_TOOL_OUTCOMES = 10;
 const MAX_ANSWER_TOKENS = 400;
 
 const SET_DRAFT_TOOL: PluginModelTool = {
@@ -74,6 +75,12 @@ export interface ConversationRequest {
   readonly utterance: string | undefined;
   /** Which tools the turn offers; a brief offers none. */
   readonly sendMode: SendMode;
+  /**
+   * What came of the model's tool calls in its previous answer, and of a send
+   * since, as plain-text lines the page wrote ("The draft was written."); a
+   * turn only, empty for a brief.
+   */
+  readonly toolOutcomes: readonly string[];
 }
 
 /**
@@ -138,7 +145,10 @@ export function parseConversationRequest(input: unknown, operation: "brief" | "t
   const rawMode = field(input, "sendMode") ?? "draft";
   const sendMode = SEND_MODES.find((mode) => mode === rawMode);
   if (sendMode === undefined) throw new Error(`conversation.${operation} needs sendMode draft or auto.`);
-  return { id, cwd, turns: turns.slice(-MAX_TURNS), draft, utterance: operation === "turn" ? utterance : undefined, sendMode };
+  const rawOutcomes = field(input, "toolOutcomes") ?? [];
+  if (!Array.isArray(rawOutcomes) || rawOutcomes.some((line) => typeof line !== "string")) throw new Error(`conversation.${operation} needs toolOutcomes as a list of text.`);
+  const toolOutcomes = operation === "turn" ? rawOutcomes.flatMap((line: string) => line.trim() === "" ? [] : [line.trim()]).slice(0, MAX_TOOL_OUTCOMES) : [];
+  return { id, cwd, turns: turns.slice(-MAX_TURNS), draft, utterance: operation === "turn" ? utterance : undefined, sendMode, toolOutcomes };
 }
 
 /** The newest user message's words and the reply after it, from the last transcript page. */
@@ -161,7 +171,7 @@ interface ModelMessage {
 /**
  * The model's messages: the context first, then the turns, then what the
  * reader said. A turn without words (an answer that only called a tool) is
- * left out; the draft in the context shows what it did. Neighbouring messages
+ * left out; the context says what came of its tool calls. Neighbouring messages
  * of one role are joined, for providers that want the roles to alternate.
  */
 export function conversationMessages(request: ConversationRequest, exchange: ReturnType<typeof latestExchange>): ModelMessage[] {
@@ -169,6 +179,7 @@ export function conversationMessages(request: ConversationRequest, exchange: Ret
     quoted("The owner's last instruction to the agent:", exchange.instruction, "(none)"),
     quoted("The agent's final reply:", exchange.reply, "(the agent has not replied with text)"),
     quoted("The draft in the owner's composer:", request.draft, "(empty)"),
+    ...(request.toolOutcomes.length === 0 ? [] : [["What Voice did with your last answer:", ...request.toolOutcomes.map((line) => `- ${line}`)].join("\n")]),
     request.utterance === undefined ? BRIEF_TASK : TURN_TASK,
   ].join("\n\n");
   const spoken: ModelMessage[] = request.turns
