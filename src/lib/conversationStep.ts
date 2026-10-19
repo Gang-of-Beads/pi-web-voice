@@ -27,8 +27,15 @@ export type ConversationState =
   | "paused"
   | "failed";
 
-/** What the auxiliary model meant by its answer; see the system prompt (server/conversation.ts). */
-export type AuxIntent = "report" | "answer" | "propose" | "revise" | "cancel";
+/**
+ * What the auxiliary model's answer does, from its checked tool calls
+ * (server/conversation.ts `auxActions`): only speaks, writes the draft
+ * (`set_draft`), sends it (`send_draft`), or writes it and sends it.
+ */
+export type AuxAction = "speak" | "propose" | "send" | "propose-and-send";
+
+/** Draft: the model writes the draft and the reader sends it. Auto send: the model may also send it (`send_draft`). Per device. */
+export type SendMode = "draft" | "auto";
 
 /** Where the open proposal is: none, written into the draft, or kept out because the draft held the reader's own text. */
 export type ProposalPlace = "none" | "in-draft" | "kept-out";
@@ -52,7 +59,8 @@ export type ConversationEvent =
   /** A run of this session started, from any device; in `confirming` it is the reader's Send. */
   | { readonly kind: "run-started" }
   | { readonly kind: "run-ended"; readonly outcome: SessionRunOutcome }
-  | { readonly kind: "aux-answered"; readonly intent: AuxIntent }
+  /** `placement` is where the answer's draft would go now (`proposalPlacement`); `none` when it wrote none. */
+  | { readonly kind: "aux-answered"; readonly action: AuxAction; readonly placement: ProposalPlace }
   /** The brief found no text reply to report. */
   | { readonly kind: "nothing-to-report" }
   /** The spoken answer ended, or speech was stopped. */
@@ -63,7 +71,7 @@ export type ConversationEvent =
   | { readonly kind: "utterance-final"; readonly heard: boolean; readonly spokenYes: boolean }
   /** Hands-free: the reader's voice was heard while Voice spoke (barge-in). */
   | { readonly kind: "voice-heard" }
-  /** The composer sent the draft. */
+  /** The composer sent the draft (after a spoken yes or `send_draft`). */
   | { readonly kind: "sent" }
   /** The composer did not send it (left, empty, not stored); the line says why. */
   | { readonly kind: "send-refused" }
@@ -79,8 +87,10 @@ export type ConversationEffect =
   | "stop-playback"
   | "speak-run-end"
   | "speak-answer"
-  | "cancel-proposal"
   | "propose"
+  | "propose-and-send"
+  | "propose-tap-send"
+  | "keep-out-not-sent"
   | "listen"
   | "finish-listening"
   | "ask-aux"
@@ -128,9 +138,11 @@ const STAY = (state: ConversationState): ConversationStep => ({ next: state, eff
  * | listening | utterance-final, other words heard | thinking | ask-aux |
  * | sending | sent | waiting-for-agent | say-sent |
  * | sending | send-refused | failed | report-failure |
- * | thinking | aux-answered propose / revise | confirming | propose |
- * | thinking | aux-answered cancel | speaking | cancel-proposal |
- * | thinking | aux-answered report / answer | speaking | speak-answer |
+ * | thinking | aux-answered speak | speaking | speak-answer |
+ * | thinking | aux-answered propose | confirming | propose (writes the draft, or keeps it out) |
+ * | thinking | aux-answered send | sending / speaking without `send()` | send / say-tap-send |
+ * | thinking | aux-answered propose-and-send, the draft free | sending / speaking without `send()` | propose-and-send / propose-tap-send |
+ * | thinking | aux-answered propose-and-send, the reader's text in the draft | confirming | keep-out-not-sent |
  * | any but off, paused | page-hidden | paused | pause |
  * | paused | page-visible | waiting-for-agent (agent running) / ready | say-resumed |
  * | any but off | stop | off | end |
@@ -160,9 +172,7 @@ export function conversationStep(situation: ConversationSituation, event: Conver
       return state === "waiting-for-agent" ? { next: "speaking", effect: "speak-run-end" } : STAY(state);
     case "aux-answered":
       if (state === "briefing") return { next: "speaking", effect: "speak-answer" };
-      if (state !== "thinking") return STAY(state);
-      if (event.intent === "propose" || event.intent === "revise") return { next: "confirming", effect: "propose" };
-      return { next: "speaking", effect: event.intent === "cancel" ? "cancel-proposal" : "speak-answer" };
+      return state === "thinking" ? auxAnswered(situation, event.action, event.placement) : STAY(state);
     case "nothing-to-report":
       return state === "briefing" ? { next: "ready", effect: "report-nothing" } : STAY(state);
     case "playback-done":
@@ -196,6 +206,18 @@ function returnState(situation: ConversationSituation): ConversationState {
   if (situation.beforeListening === "failed") return "ready";
   if (situation.beforeListening === "speaking") return situation.proposal === "none" ? "ready" : "confirming";
   return situation.beforeListening;
+}
+
+/** A turn's answer: a draft follows the draft rule, and a send needs the composer's `send()` and never sends the reader's own text in place of the draft. */
+function auxAnswered(situation: ConversationSituation, action: AuxAction, placement: ProposalPlace): ConversationStep {
+  switch (action) {
+    case "speak": return { next: "speaking", effect: "speak-answer" };
+    case "propose": return { next: "confirming", effect: "propose" };
+    case "send": return situation.canSend ? { next: "sending", effect: "send" } : { next: "speaking", effect: "say-tap-send" };
+    case "propose-and-send":
+      if (placement === "kept-out") return { next: "confirming", effect: "keep-out-not-sent" };
+      return situation.canSend ? { next: "sending", effect: "propose-and-send" } : { next: "speaking", effect: "propose-tap-send" };
+  }
 }
 
 function talkTapped(situation: ConversationSituation): ConversationStep {

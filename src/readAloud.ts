@@ -1,5 +1,6 @@
 import type { ComposerContribution, ComposerRuntimeContext, ComposerStatusLine, MessageActionContribution, MessageActionRow, PluginActivationContext, PluginDialogHandle, SessionFactScope, SessionRunEndedFact, WorkspacePanelContext, WorkspacePanelContribution } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
 import { createConversation, modelReadiness, type ConversationDeps, type ModelReadiness } from "./conversation.js";
+import type { SendMode } from "./lib/conversationStep.js";
 import { defineVoicePageOpened, renderVoicePage, VOICE_PAGE_ID, type VoicePageConversation, type VoicePageView } from "./voicePage.js";
 import { deviceClass, handsFreeOffered } from "./lib/handsFree.js";
 import { ReadAloudPlayer, sameScope, type ReadingSource, type ReadingWords, type SpeechEngine, type SpeechScope } from "./lib/readAloudPlayer.js";
@@ -31,6 +32,7 @@ import type { ReadAloudSettings } from "./voiceSettings.js";
 
 const READ_REPLIES_KEY = "pi-web-voice.read-replies";
 const HANDS_FREE_KEY = "pi-web-voice.hands-free";
+const SEND_MODE_KEY = "pi-web-voice.send-mode";
 
 export interface ReadAloud {
   readonly composer: ComposerContribution;
@@ -93,6 +95,24 @@ function storeSwitch(key: string, on: boolean): void {
   }
 }
 
+/** This device's chosen send mode: Auto send only when stored, Draft otherwise. */
+function storedSendMode(): SendMode {
+  try {
+    return localStorage.getItem(SEND_MODE_KEY) === "auto" ? "auto" : "draft";
+  } catch {
+    return "draft";
+  }
+}
+
+function storeSendMode(mode: SendMode): void {
+  try {
+    if (mode === "auto") localStorage.setItem(SEND_MODE_KEY, "auto");
+    else localStorage.removeItem(SEND_MODE_KEY);
+  } catch {
+    // The page reads the stored mode back, so a browser that keeps nothing stays on Draft.
+  }
+}
+
 function readRepliesOn(): boolean {
   return switchOn(READ_REPLIES_KEY);
 }
@@ -151,10 +171,16 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     unlockSpeech: () => { engine()?.unlock(); },
     voiceLanguage: () => (deps.settings().voice.startsWith("zh") ? "zh" : "en"),
     dictation: deps.dictation,
+    sendMode,
     handsFree: () => handsFreeOfferedHere() && switchOn(HANDS_FREE_KEY),
     boardStreaming: (scope) => context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.streaming,
     redraw: () => { redraw(); },
   });
+
+  /** The send mode a turn uses: Auto send only where this device chose it and the machine offers it. */
+  function sendMode(): SendMode {
+    return model?.autoSend === true ? storedSendMode() : "draft";
+  }
 
   function redraw(): void {
     redrawComposer?.();
@@ -368,9 +394,9 @@ export function createReadAloud(context: PluginActivationContext, deps: {
   function askModel(): void {
     const call = context.callOperation;
     if (call === undefined) return;
-    model = { line: { text: "Checking which model Voice may use…", severity: "info" }, blocksStart: false };
+    model = { line: { text: "Checking which model Voice may use…", severity: "info" }, blocksStart: false, autoSend: model?.autoSend };
     call("conversation.status").then((answer) => { model = modelReadiness(answer); }, (error: unknown) => {
-      model = { line: { text: `Could not ask this machine which model Voice may use: ${describeError(error)}`, severity: "problem" }, blocksStart: false };
+      model = { line: { text: `Could not ask this machine which model Voice may use: ${describeError(error)}`, severity: "problem" }, blocksStart: false, autoSend: undefined };
     }).finally(redraw);
   }
 
@@ -415,6 +441,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
         reading: conversation.isOn(scope) ? { active: false, line: undefined } : { active: player.isReading(scope), line: player.status(scope) },
         readReplies: context.sessions === undefined ? undefined : readRepliesOn(),
         model: conversationView.kind === "unavailable" ? undefined : model?.line,
+        sendMode: { mode: sendMode(), autoSend: model?.autoSend },
         conversation: conversationView,
         log: conversation.log(scope),
         handsFree: conversationView.kind !== "unavailable" && handsFreeOfferedHere() ? switchOn(HANDS_FREE_KEY) : undefined,
@@ -433,6 +460,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
         },
         stopReading: () => { player.voiceTapped(); },
         end: () => { conversation.end(scope); },
+        chooseSendMode: (mode) => { storeSendMode(mode); redraw(); },
         toggleHandsFree: () => { storeSwitch(HANDS_FREE_KEY, !switchOn(HANDS_FREE_KEY)); redraw(); },
       });
     },

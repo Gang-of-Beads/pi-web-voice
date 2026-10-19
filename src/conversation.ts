@@ -1,5 +1,5 @@
 import type { ComposerRuntimeContext, ComposerStatusLine, ContributionPresentation, PluginActivationContext, SessionRunOutcome } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
-import { conversationStep, isSpokenYes, micWanted, proposalPlacement, type AuxIntent, type ConversationEffect, type ConversationEvent, type ConversationSituation } from "./lib/conversationStep.js";
+import { conversationStep, isSpokenYes, micWanted, proposalPlacement, type AuxAction, type ConversationEffect, type ConversationEvent, type ConversationSituation, type ProposalPlace, type SendMode } from "./lib/conversationStep.js";
 import { sameScope, type ReadAloudPlayer, type ReadingSource, type SpeechScope } from "./lib/readAloudPlayer.js";
 import { runFailedSentence, speechLanguage, type SpeechLanguage } from "./lib/speakableText.js";
 import type { VoiceController, VoiceControllerCallbacks } from "./lib/voiceController.js";
@@ -10,12 +10,13 @@ import type { ConversationTurn } from "./server/conversation.js";
 
 /**
  * Conversation mode, the page half: the auxiliary model reports the reply
- * that ended, the reader talks back with Talk (the Voice control), and an
- * instruction they agree on becomes the composer draft, visible and editable,
- * which the reader sends with Send, or by saying a fixed yes-phrase after
- * Talk: then the plugin presses Send for the draft on screen (the composer's
- * `send()`), and the host marks the message as sent with Voice. The model only
- * proposes; it never sends.
+ * that ended, the reader talks back with Talk (the Voice control), and the
+ * model writes an instruction they agree on into the composer draft through
+ * its `set_draft` tool, visible and editable. The reader sends it with Send,
+ * or by saying a fixed yes-phrase after Talk; in Auto send the model may also
+ * call `send_draft`. Either way the plugin presses Send for the draft on
+ * screen (the composer's `send()`), and the host marks the message as sent
+ * with Voice. The model's text is only spoken.
  *
  * One conversation per page, for the session on screen. Its turns and what it
  * wrote or sent (the Voice page's preview) live only in this page while the
@@ -26,7 +27,8 @@ import type { ConversationTurn } from "./server/conversation.js";
 
 /** One entry of the Voice page's preview: what was said, and what Voice wrote into the draft or sent. */
 export interface ConversationLogEntry {
-  readonly kind: "owner" | "voice" | "draft-written" | "sent";
+  /** `ignored`: a tool call of the model's that Voice did not act on, and why. */
+  readonly kind: "owner" | "voice" | "draft-written" | "sent" | "ignored";
   readonly text: string;
 }
 
@@ -61,6 +63,8 @@ export interface ConversationDeps {
     readonly config: () => PiWebSpeechToTextConfig | undefined;
     readonly create: (callbacks: VoiceControllerCallbacks) => VoiceController;
   };
+  /** This device's send mode where the machine offers it; read for each turn. */
+  readonly sendMode: () => SendMode;
   /** Hands-free on this device (offered for its device class and switched on). */
   readonly handsFree: () => boolean;
   /** Whether a run of this session is going by the fleet board, when the page has heard; undefined when not known. */
@@ -97,6 +101,8 @@ interface ActiveConversation {
 
 interface StepPayload {
   readonly answer?: { readonly speak: string; readonly draft?: string };
+  /** Where the answer's draft goes, decided when the answer arrived. */
+  readonly placement?: ProposalPlace;
   readonly outcome?: SessionRunOutcome;
   readonly utterance?: string;
   readonly line?: ComposerStatusLine;
@@ -111,18 +117,21 @@ const MAX_STATUS_WORDS = 60;
 const SPOKEN: Readonly<Record<SpeechLanguage, {
   runEnded: Readonly<Record<"stopped" | "interrupted" | "unknown", string>>;
   draftKept: string;
+  notSent: string;
   sent: string;
   tapSend: string;
 }>> = {
   zh: {
     runEnded: { stopped: "这次运行被停止了。", interrupted: "这次运行被打断了。", unknown: "不知道这次运行是怎么结束的。" },
     draftKept: "你的草稿里已有内容，点 Voice 替换。",
+    notSent: "所以没有发送。",
     sent: "已发送。",
     tapSend: "点发送按钮发送。",
   },
   en: {
     runEnded: { stopped: "The run was stopped.", interrupted: "The run was interrupted.", unknown: "Could not tell how the run ended." },
     draftKept: "Your draft already has text; tap Voice to replace it.",
+    notSent: "So nothing was sent.",
     sent: "Sent.",
     tapSend: "Tap Send to send it.",
   },
@@ -163,22 +172,57 @@ const TRANSCRIPT_LINES: Readonly<Record<string, ComposerStatusLine>> = {
   unsupported: problem("Conversation needs a newer PI WEB on this machine"),
 };
 
-const AUX_INTENTS: readonly AuxIntent[] = ["report", "answer", "propose", "revise", "cancel"];
+const NOTHING_SAID_LINE = problem("The model's answer had nothing to say or do");
+
+/** Why a tool call was not acted on (server/conversation.ts `IgnoredToolCall`), as the preview says it; a newer reason is shown as it came. */
+const IGNORED_REASONS: Readonly<Record<string, string>> = {
+  "bad-arguments": "its arguments were not usable",
+  repeated: "it was called more than once in one answer",
+  "send-before-draft": "it came before the draft it would send was written",
+  "not-offered": "Voice did not offer it in this send mode",
+  "unreadable-arguments": "its arguments could not be read",
+};
+
+const KEPT_OUT_NOT_SENT = "send_draft: not sent, because the draft holds text you typed.";
 
 function field(value: unknown, key: string): unknown {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined;
 }
 
-/** The server half's answer (server/conversation.ts `ConversationAnswer`), read defensively, as the event it is. */
-function answerEvent(answer: unknown): { readonly event: ConversationEvent; readonly payload: StepPayload } {
+/** The ignored tool calls of an answer, as preview lines. */
+function ignoredLines(answer: unknown): string[] {
+  const ignored = field(answer, "ignored");
+  if (!Array.isArray(ignored)) return [];
+  return ignored.map((entry: unknown) => {
+    const tool = field(entry, "tool");
+    const reason = field(entry, "reason");
+    const why = typeof reason === "string" ? IGNORED_REASONS[reason] ?? reason : "no reason given";
+    return `${typeof tool === "string" ? tool : "a tool"}: ${why}.`;
+  });
+}
+
+/** What an answer's checked tool calls do. */
+function auxAction(draft: string | undefined, send: boolean): AuxAction {
+  if (draft !== undefined) return send ? "propose-and-send" : "propose";
+  return send ? "send" : "speak";
+}
+
+/**
+ * The server half's answer (server/conversation.ts `ConversationAnswer`), read
+ * defensively, as the event it is; `placement` says where a draft would go now.
+ */
+function answerEvent(answer: unknown, placement: () => Exclude<ProposalPlace, "none">): { readonly event: ConversationEvent; readonly payload: StepPayload } {
   const kind = field(answer, "kind");
   const failed = (line: ComposerStatusLine) => ({ event: { kind: "step-failed" } satisfies ConversationEvent, payload: { line } });
   if (kind === "answered") {
     const speak = field(answer, "speak");
-    const intent = AUX_INTENTS.find((candidate) => candidate === field(answer, "intent"));
-    const draft = field(answer, "draft");
-    if (typeof speak === "string" && intent !== undefined) {
-      return { event: { kind: "aux-answered", intent }, payload: { answer: typeof draft === "string" ? { speak, draft } : { speak } } };
+    const rawDraft = field(answer, "draft");
+    const draft = typeof rawDraft === "string" && rawDraft.trim() !== "" ? rawDraft : undefined;
+    const action = auxAction(draft, field(answer, "send") === true);
+    if (typeof speak === "string") {
+      if (speak.trim() === "" && action === "speak") return failed(NOTHING_SAID_LINE);
+      const where = draft === undefined ? "none" : placement();
+      return { event: { kind: "aux-answered", action, placement: where }, payload: { answer: draft === undefined ? { speak } : { speak, draft }, placement: where } };
     }
   }
   if (kind === "nothing-to-report") return { event: { kind: "nothing-to-report" }, payload: {} };
@@ -198,6 +242,12 @@ function answerEvent(answer: unknown): { readonly event: ConversationEvent; read
 export interface ModelReadiness {
   readonly line: ComposerStatusLine;
   readonly blocksStart: boolean;
+  /**
+   * Whether this machine's Voice can offer `send_draft` (Auto send): true when
+   * its model answer says so, false when it named a model without saying so
+   * (an older server half), undefined when there is no model to ask.
+   */
+  readonly autoSend: boolean | undefined;
 }
 
 /** Refusals only the owner's config can lift; a machine still starting, or a reason newer than this plugin, lets Start try. */
@@ -209,15 +259,16 @@ export function modelReadiness(answer: unknown): ModelReadiness {
   const model = field(answer, "model");
   const name = typeof model === "string" ? model : "";
   const reasoning = field(answer, "reasoning");
-  if (kind === "ready") return { line: info(`Model: ${name}, reasoning ${typeof reasoning === "string" ? reasoning : "off"}`), blocksStart: false };
-  if (kind === "no-grant") return { line: problem("No model is granted to Voice. Add plugins.voice.models in config."), blocksStart: true };
+  const autoSend = field(answer, "autoSend") === true;
+  if (kind === "ready") return { line: info(`Model: ${name}, reasoning ${typeof reasoning === "string" ? reasoning : "off"}`), blocksStart: false, autoSend };
+  if (kind === "no-grant") return { line: problem("No model is granted to Voice. Add plugins.voice.models in config."), blocksStart: true, autoSend: undefined };
   const reason = field(answer, "reason");
   if (kind === "refused" && typeof reason === "string") {
-    return { line: problem(REFUSALS[reason]?.(name) ?? `The model ${name} cannot be called on this machine now (${reason})`), blocksStart: CONFIG_REFUSALS.includes(reason) };
+    return { line: problem(REFUSALS[reason]?.(name) ?? `The model ${name} cannot be called on this machine now (${reason})`), blocksStart: CONFIG_REFUSALS.includes(reason), autoSend };
   }
   const message = field(answer, "message");
-  if (kind === "misconfigured" && typeof message === "string") return { line: problem(message), blocksStart: true };
-  return { line: problem("The machine's answer about Voice's model was not understood"), blocksStart: false };
+  if (kind === "misconfigured" && typeof message === "string") return { line: problem(message), blocksStart: true, autoSend: undefined };
+  return { line: problem("The machine's answer about Voice's model was not understood"), blocksStart: false, autoSend: undefined };
 }
 
 function scopeKey(scope: SpeechScope): string {
@@ -292,6 +343,11 @@ export function createConversation(context: PluginActivationContext, deps: Conve
   function speak(c: ActiveConversation, text: string): void {
     c.speechGeneration += 1;
     const generation = c.speechGeneration;
+    if (text.trim() === "") {
+      c.speech = undefined;
+      queueMicrotask(() => { if (active === c && generation === c.speechGeneration) step(c, { kind: "playback-done" }); });
+      return;
+    }
     c.speech = text;
     deps.player.read({
       scope: c.scope,
@@ -306,7 +362,9 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     });
   }
 
+  /** A turn without words (an answer that only called a tool) is neither kept nor shown. */
   function addTurn(c: ActiveConversation, turn: ConversationTurn): void {
+    if (turn.text.trim() === "") return;
     c.turns.push(turn);
     c.log.push({ kind: turn.role, text: turn.text });
   }
@@ -333,12 +391,13 @@ export function createConversation(context: PluginActivationContext, deps: Conve
       cwd: c.cwd,
       turns: c.turns.slice(c.sinceReply).map((turn) => ({ role: turn.role, text: turn.text })),
       draft: c.composer.draft,
-      ...(utterance === undefined ? {} : { utterance }),
+      ...(utterance === undefined ? {} : { utterance, sendMode: deps.sendMode() }),
     };
     call(operation, input).then((answer) => {
       if (controller.signal.aborted) return;
       c.aux = undefined;
-      const { event, payload } = answerEvent(answer);
+      for (const line of ignoredLines(answer)) c.log.push({ kind: "ignored", text: line });
+      const { event, payload } = answerEvent(answer, () => proposalPlacement(c.composer.draft, c.lastWritten));
       step(c, event, payload);
     }, (error: unknown) => {
       if (controller.signal.aborted) return;
@@ -360,6 +419,35 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     c.situation = { ...c.situation, proposal: "in-draft" };
   }
 
+  /** `set_draft`: write the draft, or keep it out when the reader's own text is there; the model's words become its turn. */
+  function placeProposal(c: ActiveConversation, payload: StepPayload): void {
+    const words = payload.answer?.draft ?? "";
+    c.proposal = words;
+    if (payload.placement === "in-draft") writeProposal(c, words);
+    else c.situation = { ...c.situation, proposal: "kept-out" };
+    addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
+  }
+
+  /** Press Send for the draft on screen; `sent` is what that draft holds, for the preview and the status line. */
+  function sendDraft(c: ActiveConversation, sent: string, payload: StepPayload): void {
+    const send = c.composer.send;
+    if (send === undefined) {
+      failSoon(c, NOT_SENT_LINE);
+      return;
+    }
+    send().then((result) => {
+      if (result === "sent") step(c, { kind: "sent" }, { sent, ...(payload.answer === undefined ? {} : { answer: payload.answer }) });
+      else step(c, { kind: "send-refused" }, { line: SEND_REFUSALS[result] ?? NOT_SENT_LINE });
+    }, (error: unknown) => {
+      step(c, { kind: "send-refused" }, { line: problem(`The message was not sent: ${describeError(error)}`) });
+    });
+  }
+
+  /** The model's words, then Voice's own line. */
+  function spokenWith(payload: StepPayload, ...lines: readonly string[]): string {
+    return [payload.answer?.speak ?? "", ...lines].filter((line) => line.trim() !== "").join(" ");
+  }
+
   const executors: Readonly<Record<ConversationEffect, (c: ActiveConversation, payload: StepPayload) => void>> = {
     brief: (c) => {
       c.sinceReply = c.turns.length;
@@ -368,20 +456,22 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     "stop-playback": (c) => { stopSpeech(c); },
     "speak-run-end": (c, payload) => { speak(c, runEndLine(c, payload.outcome)); },
     "speak-answer": speakAnswer,
-    "cancel-proposal": (c, payload) => {
-      c.proposal = undefined;
-      c.situation = { ...c.situation, proposal: "none" };
-      speakAnswer(c, payload);
-    },
     propose: (c, payload) => {
-      const words = payload.answer?.draft ?? "";
-      const spoken = payload.answer?.speak ?? "";
-      const place = proposalPlacement(c.composer.draft, c.lastWritten);
-      c.proposal = words;
-      if (place === "in-draft") writeProposal(c, words);
-      else c.situation = { ...c.situation, proposal: "kept-out" };
-      addTurn(c, { role: "voice", text: spoken });
-      speak(c, place === "in-draft" ? spoken : `${spoken} ${SPOKEN[language(c)].draftKept}`);
+      placeProposal(c, payload);
+      speak(c, payload.placement === "in-draft" ? spokenWith(payload) : spokenWith(payload, SPOKEN[language(c)].draftKept));
+    },
+    "propose-and-send": (c, payload) => {
+      placeProposal(c, payload);
+      sendDraft(c, payload.answer?.draft ?? "", payload);
+    },
+    "propose-tap-send": (c, payload) => {
+      placeProposal(c, payload);
+      speak(c, spokenWith(payload, SPOKEN[language(c)].tapSend));
+    },
+    "keep-out-not-sent": (c, payload) => {
+      placeProposal(c, payload);
+      c.log.push({ kind: "ignored", text: KEPT_OUT_NOT_SENT });
+      speak(c, spokenWith(payload, SPOKEN[language(c)].draftKept, SPOKEN[language(c)].notSent));
     },
     listen: (c) => {
       stopSpeech(c);
@@ -401,27 +491,22 @@ export function createConversation(context: PluginActivationContext, deps: Conve
       c.proposal = undefined;
       c.situation = { ...c.situation, proposal: "none" };
     },
-    send: (c) => {
-      const send = c.composer.send;
-      if (send === undefined) {
-        failSoon(c, NOT_SENT_LINE);
-        return;
-      }
-      const draft = c.composer.draft;
-      send().then((result) => {
-        if (result === "sent") step(c, { kind: "sent" }, { sent: draft });
-        else step(c, { kind: "send-refused" }, { line: SEND_REFUSALS[result] ?? NOT_SENT_LINE });
-      }, (error: unknown) => {
-        step(c, { kind: "send-refused" }, { line: problem(`The message was not sent: ${describeError(error)}`) });
-      });
+    send: (c, payload) => {
+      addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
+      sendDraft(c, c.composer.draft, payload);
     },
     "say-sent": (c, payload) => {
-      c.log.push({ kind: "sent", text: payload.sent ?? "" });
+      const sent = payload.sent ?? "";
+      c.log.push({ kind: "sent", text: sent });
       c.proposal = undefined;
       c.situation = { ...c.situation, proposal: "none" };
-      speak(c, SPOKEN[language(c)].sent);
+      speak(c, spokenWith(payload, SPOKEN[language(c)].sent));
+      c.note = info(`Sent to the agent: ${excerpt(sent)}`);
     },
-    "say-tap-send": (c) => { speak(c, SPOKEN[language(c)].tapSend); },
+    "say-tap-send": (c, payload) => {
+      addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
+      speak(c, spokenWith(payload, SPOKEN[language(c)].tapSend));
+    },
     "report-nothing": (c) => { c.note = NOTHING_LINE; },
     pause: (c) => {
       stopSpeech(c);

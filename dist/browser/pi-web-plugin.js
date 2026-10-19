@@ -867,9 +867,7 @@ function conversationStep(situation, event) {
       return state === "waiting-for-agent" ? { next: "speaking", effect: "speak-run-end" } : STAY(state);
     case "aux-answered":
       if (state === "briefing") return { next: "speaking", effect: "speak-answer" };
-      if (state !== "thinking") return STAY(state);
-      if (event.intent === "propose" || event.intent === "revise") return { next: "confirming", effect: "propose" };
-      return { next: "speaking", effect: event.intent === "cancel" ? "cancel-proposal" : "speak-answer" };
+      return state === "thinking" ? auxAnswered(situation, event.action, event.placement) : STAY(state);
     case "nothing-to-report":
       return state === "briefing" ? { next: "ready", effect: "report-nothing" } : STAY(state);
     case "playback-done":
@@ -897,6 +895,19 @@ function returnState(situation) {
   if (situation.beforeListening === "failed") return "ready";
   if (situation.beforeListening === "speaking") return situation.proposal === "none" ? "ready" : "confirming";
   return situation.beforeListening;
+}
+function auxAnswered(situation, action, placement) {
+  switch (action) {
+    case "speak":
+      return { next: "speaking", effect: "speak-answer" };
+    case "propose":
+      return { next: "confirming", effect: "propose" };
+    case "send":
+      return situation.canSend ? { next: "sending", effect: "send" } : { next: "speaking", effect: "say-tap-send" };
+    case "propose-and-send":
+      if (placement === "kept-out") return { next: "confirming", effect: "keep-out-not-sent" };
+      return situation.canSend ? { next: "sending", effect: "propose-and-send" } : { next: "speaking", effect: "propose-tap-send" };
+  }
 }
 function talkTapped(situation) {
   switch (situation.state) {
@@ -1269,12 +1280,14 @@ var SPOKEN = {
   zh: {
     runEnded: { stopped: "\u8FD9\u6B21\u8FD0\u884C\u88AB\u505C\u6B62\u4E86\u3002", interrupted: "\u8FD9\u6B21\u8FD0\u884C\u88AB\u6253\u65AD\u4E86\u3002", unknown: "\u4E0D\u77E5\u9053\u8FD9\u6B21\u8FD0\u884C\u662F\u600E\u4E48\u7ED3\u675F\u7684\u3002" },
     draftKept: "\u4F60\u7684\u8349\u7A3F\u91CC\u5DF2\u6709\u5185\u5BB9\uFF0C\u70B9 Voice \u66FF\u6362\u3002",
+    notSent: "\u6240\u4EE5\u6CA1\u6709\u53D1\u9001\u3002",
     sent: "\u5DF2\u53D1\u9001\u3002",
     tapSend: "\u70B9\u53D1\u9001\u6309\u94AE\u53D1\u9001\u3002"
   },
   en: {
     runEnded: { stopped: "The run was stopped.", interrupted: "The run was interrupted.", unknown: "Could not tell how the run ended." },
     draftKept: "Your draft already has text; tap Voice to replace it.",
+    notSent: "So nothing was sent.",
     sent: "Sent.",
     tapSend: "Tap Send to send it."
   }
@@ -1307,19 +1320,44 @@ var TRANSCRIPT_LINES = {
   unreadable: problem("This session's transcript cannot be read"),
   unsupported: problem("Conversation needs a newer PI WEB on this machine")
 };
-var AUX_INTENTS = ["report", "answer", "propose", "revise", "cancel"];
+var NOTHING_SAID_LINE = problem("The model's answer had nothing to say or do");
+var IGNORED_REASONS = {
+  "bad-arguments": "its arguments were not usable",
+  repeated: "it was called more than once in one answer",
+  "send-before-draft": "it came before the draft it would send was written",
+  "not-offered": "Voice did not offer it in this send mode",
+  "unreadable-arguments": "its arguments could not be read"
+};
+var KEPT_OUT_NOT_SENT = "send_draft: not sent, because the draft holds text you typed.";
 function field(value, key) {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
 }
-function answerEvent(answer) {
+function ignoredLines(answer) {
+  const ignored = field(answer, "ignored");
+  if (!Array.isArray(ignored)) return [];
+  return ignored.map((entry) => {
+    const tool = field(entry, "tool");
+    const reason = field(entry, "reason");
+    const why = typeof reason === "string" ? IGNORED_REASONS[reason] ?? reason : "no reason given";
+    return `${typeof tool === "string" ? tool : "a tool"}: ${why}.`;
+  });
+}
+function auxAction(draft, send) {
+  if (draft !== void 0) return send ? "propose-and-send" : "propose";
+  return send ? "send" : "speak";
+}
+function answerEvent(answer, placement) {
   const kind = field(answer, "kind");
   const failed = (line) => ({ event: { kind: "step-failed" }, payload: { line } });
   if (kind === "answered") {
     const speak = field(answer, "speak");
-    const intent = AUX_INTENTS.find((candidate) => candidate === field(answer, "intent"));
-    const draft = field(answer, "draft");
-    if (typeof speak === "string" && intent !== void 0) {
-      return { event: { kind: "aux-answered", intent }, payload: { answer: typeof draft === "string" ? { speak, draft } : { speak } } };
+    const rawDraft = field(answer, "draft");
+    const draft = typeof rawDraft === "string" && rawDraft.trim() !== "" ? rawDraft : void 0;
+    const action = auxAction(draft, field(answer, "send") === true);
+    if (typeof speak === "string") {
+      if (speak.trim() === "" && action === "speak") return failed(NOTHING_SAID_LINE);
+      const where = draft === void 0 ? "none" : placement();
+      return { event: { kind: "aux-answered", action, placement: where }, payload: { answer: draft === void 0 ? { speak } : { speak, draft }, placement: where } };
     }
   }
   if (kind === "nothing-to-report") return { event: { kind: "nothing-to-report" }, payload: {} };
@@ -1340,15 +1378,16 @@ function modelReadiness(answer) {
   const model = field(answer, "model");
   const name = typeof model === "string" ? model : "";
   const reasoning = field(answer, "reasoning");
-  if (kind === "ready") return { line: info(`Model: ${name}, reasoning ${typeof reasoning === "string" ? reasoning : "off"}`), blocksStart: false };
-  if (kind === "no-grant") return { line: problem("No model is granted to Voice. Add plugins.voice.models in config."), blocksStart: true };
+  const autoSend = field(answer, "autoSend") === true;
+  if (kind === "ready") return { line: info(`Model: ${name}, reasoning ${typeof reasoning === "string" ? reasoning : "off"}`), blocksStart: false, autoSend };
+  if (kind === "no-grant") return { line: problem("No model is granted to Voice. Add plugins.voice.models in config."), blocksStart: true, autoSend: void 0 };
   const reason = field(answer, "reason");
   if (kind === "refused" && typeof reason === "string") {
-    return { line: problem(REFUSALS[reason]?.(name) ?? `The model ${name} cannot be called on this machine now (${reason})`), blocksStart: CONFIG_REFUSALS.includes(reason) };
+    return { line: problem(REFUSALS[reason]?.(name) ?? `The model ${name} cannot be called on this machine now (${reason})`), blocksStart: CONFIG_REFUSALS.includes(reason), autoSend };
   }
   const message = field(answer, "message");
-  if (kind === "misconfigured" && typeof message === "string") return { line: problem(message), blocksStart: true };
-  return { line: problem("The machine's answer about Voice's model was not understood"), blocksStart: false };
+  if (kind === "misconfigured" && typeof message === "string") return { line: problem(message), blocksStart: true, autoSend: void 0 };
+  return { line: problem("The machine's answer about Voice's model was not understood"), blocksStart: false, autoSend: void 0 };
 }
 function scopeKey(scope) {
   return JSON.stringify([scope.machineId, scope.sessionId]);
@@ -1409,6 +1448,13 @@ function createConversation(context, deps) {
   function speak(c, text) {
     c.speechGeneration += 1;
     const generation = c.speechGeneration;
+    if (text.trim() === "") {
+      c.speech = void 0;
+      queueMicrotask(() => {
+        if (active === c && generation === c.speechGeneration) step(c, { kind: "playback-done" });
+      });
+      return;
+    }
     c.speech = text;
     deps.player.read({
       scope: c.scope,
@@ -1423,6 +1469,7 @@ function createConversation(context, deps) {
     });
   }
   function addTurn(c, turn) {
+    if (turn.text.trim() === "") return;
     c.turns.push(turn);
     c.log.push({ kind: turn.role, text: turn.text });
   }
@@ -1449,12 +1496,13 @@ function createConversation(context, deps) {
       cwd: c.cwd,
       turns: c.turns.slice(c.sinceReply).map((turn) => ({ role: turn.role, text: turn.text })),
       draft: c.composer.draft,
-      ...utterance === void 0 ? {} : { utterance }
+      ...utterance === void 0 ? {} : { utterance, sendMode: deps.sendMode() }
     };
     call(operation, input).then((answer) => {
       if (controller.signal.aborted) return;
       c.aux = void 0;
-      const { event, payload } = answerEvent(answer);
+      for (const line of ignoredLines(answer)) c.log.push({ kind: "ignored", text: line });
+      const { event, payload } = answerEvent(answer, () => proposalPlacement(c.composer.draft, c.lastWritten));
       step(c, event, payload);
     }, (error) => {
       if (controller.signal.aborted) return;
@@ -1473,6 +1521,29 @@ function createConversation(context, deps) {
     c.log.push({ kind: "draft-written", text: words });
     c.situation = { ...c.situation, proposal: "in-draft" };
   }
+  function placeProposal(c, payload) {
+    const words = payload.answer?.draft ?? "";
+    c.proposal = words;
+    if (payload.placement === "in-draft") writeProposal(c, words);
+    else c.situation = { ...c.situation, proposal: "kept-out" };
+    addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
+  }
+  function sendDraft(c, sent, payload) {
+    const send = c.composer.send;
+    if (send === void 0) {
+      failSoon(c, NOT_SENT_LINE);
+      return;
+    }
+    send().then((result) => {
+      if (result === "sent") step(c, { kind: "sent" }, { sent, ...payload.answer === void 0 ? {} : { answer: payload.answer } });
+      else step(c, { kind: "send-refused" }, { line: SEND_REFUSALS[result] ?? NOT_SENT_LINE });
+    }, (error) => {
+      step(c, { kind: "send-refused" }, { line: problem(`The message was not sent: ${describeError(error)}`) });
+    });
+  }
+  function spokenWith(payload, ...lines) {
+    return [payload.answer?.speak ?? "", ...lines].filter((line) => line.trim() !== "").join(" ");
+  }
   const executors = {
     brief: (c) => {
       c.sinceReply = c.turns.length;
@@ -1485,20 +1556,22 @@ function createConversation(context, deps) {
       speak(c, runEndLine(c, payload.outcome));
     },
     "speak-answer": speakAnswer,
-    "cancel-proposal": (c, payload) => {
-      c.proposal = void 0;
-      c.situation = { ...c.situation, proposal: "none" };
-      speakAnswer(c, payload);
-    },
     propose: (c, payload) => {
-      const words = payload.answer?.draft ?? "";
-      const spoken = payload.answer?.speak ?? "";
-      const place = proposalPlacement(c.composer.draft, c.lastWritten);
-      c.proposal = words;
-      if (place === "in-draft") writeProposal(c, words);
-      else c.situation = { ...c.situation, proposal: "kept-out" };
-      addTurn(c, { role: "voice", text: spoken });
-      speak(c, place === "in-draft" ? spoken : `${spoken} ${SPOKEN[language(c)].draftKept}`);
+      placeProposal(c, payload);
+      speak(c, payload.placement === "in-draft" ? spokenWith(payload) : spokenWith(payload, SPOKEN[language(c)].draftKept));
+    },
+    "propose-and-send": (c, payload) => {
+      placeProposal(c, payload);
+      sendDraft(c, payload.answer?.draft ?? "", payload);
+    },
+    "propose-tap-send": (c, payload) => {
+      placeProposal(c, payload);
+      speak(c, spokenWith(payload, SPOKEN[language(c)].tapSend));
+    },
+    "keep-out-not-sent": (c, payload) => {
+      placeProposal(c, payload);
+      c.log.push({ kind: "ignored", text: KEPT_OUT_NOT_SENT });
+      speak(c, spokenWith(payload, SPOKEN[language(c)].draftKept, SPOKEN[language(c)].notSent));
     },
     listen: (c) => {
       stopSpeech(c);
@@ -1520,28 +1593,21 @@ function createConversation(context, deps) {
       c.proposal = void 0;
       c.situation = { ...c.situation, proposal: "none" };
     },
-    send: (c) => {
-      const send = c.composer.send;
-      if (send === void 0) {
-        failSoon(c, NOT_SENT_LINE);
-        return;
-      }
-      const draft = c.composer.draft;
-      send().then((result) => {
-        if (result === "sent") step(c, { kind: "sent" }, { sent: draft });
-        else step(c, { kind: "send-refused" }, { line: SEND_REFUSALS[result] ?? NOT_SENT_LINE });
-      }, (error) => {
-        step(c, { kind: "send-refused" }, { line: problem(`The message was not sent: ${describeError(error)}`) });
-      });
+    send: (c, payload) => {
+      addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
+      sendDraft(c, c.composer.draft, payload);
     },
     "say-sent": (c, payload) => {
-      c.log.push({ kind: "sent", text: payload.sent ?? "" });
+      const sent = payload.sent ?? "";
+      c.log.push({ kind: "sent", text: sent });
       c.proposal = void 0;
       c.situation = { ...c.situation, proposal: "none" };
-      speak(c, SPOKEN[language(c)].sent);
+      speak(c, spokenWith(payload, SPOKEN[language(c)].sent));
+      c.note = info(`Sent to the agent: ${excerpt(sent)}`);
     },
-    "say-tap-send": (c) => {
-      speak(c, SPOKEN[language(c)].tapSend);
+    "say-tap-send": (c, payload) => {
+      addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
+      speak(c, spokenWith(payload, SPOKEN[language(c)].tapSend));
     },
     "report-nothing": (c) => {
       c.note = NOTHING_LINE;
@@ -1746,7 +1812,8 @@ var LOG_LABELS = {
   owner: "You",
   voice: "Voice",
   "draft-written": "Draft written",
-  sent: "Sent to the agent"
+  sent: "Sent to the agent",
+  ignored: "Tool call ignored"
 };
 function renderVoicePage(html, ui, view, actions) {
   const button = (spec) => ui?.renderButton === void 0 ? html`<button type="button" class="own-button" ?disabled=${spec.disabled === true} @click=${spec.run}>${spec.label}</button>` : ui.renderButton(spec);
@@ -1795,10 +1862,14 @@ function renderVoicePage(html, ui, view, actions) {
         ${view.model === void 0 ? null : statusLine(view.model)}
         ${view.conversation.kind === "unavailable" ? statusLine(view.conversation.line) : html`<fieldset>
               <legend>Send mode</legend>
-              <label class="option"><input type="radio" name="pi-voice-send-mode" checked><span>Draft</span>
+              <label class="option"><input type="radio" name="pi-voice-send-mode" .checked=${view.sendMode.mode === "draft"} @change=${() => {
+    actions.chooseSendMode("draft");
+  }}><span>Draft</span>
                 <span class="note">Voice writes what you agree on into the draft; you send it with Send, or by saying "send it" (发送).</span></label>
-              <label class="option disabled"><input type="radio" name="pi-voice-send-mode" disabled><span>Auto send</span>
-                <span class="note">Voice may also send the draft when you agree. Needs a newer PI WEB.</span></label>
+              <label class=${view.sendMode.autoSend === true ? "option" : "option disabled"}><input type="radio" name="pi-voice-send-mode" .checked=${view.sendMode.mode === "auto"} ?disabled=${view.sendMode.autoSend !== true} @change=${() => {
+    actions.chooseSendMode("auto");
+  }}><span>Auto send</span>
+                <span class="note">Voice may also send the draft when it judges you agreed, and says what it sent.${view.sendMode.autoSend === false ? " Needs a newer Voice on this machine." : ""} Changes apply from your next words.</span></label>
             </fieldset>
             <div class="actions">${view.conversation.kind === "on" ? button({ label: "End conversation", run: actions.end }) : button({ label: "Start conversation", primary: true, disabled: !view.conversation.canStart, run: actions.start })}</div>
             ${view.conversation.kind === "off" && view.conversation.why !== void 0 ? html`<p class="note">${view.conversation.why}</p>` : null}
@@ -1957,6 +2028,7 @@ function createBrowserSpeechEngine(synthesis) {
 // src/readAloud.ts
 var READ_REPLIES_KEY = "pi-web-voice.read-replies";
 var HANDS_FREE_KEY = "pi-web-voice.hands-free";
+var SEND_MODE_KEY = "pi-web-voice.send-mode";
 var REPLY_NOTICES = {
   "no-text": { text: "The last reply has no text to read", severity: "info" },
   "not-ready": { text: "This machine is still starting; try again", severity: "info" },
@@ -1992,6 +2064,20 @@ function storeSwitch(key, on) {
   try {
     if (on) localStorage.setItem(key, "on");
     else localStorage.removeItem(key);
+  } catch {
+  }
+}
+function storedSendMode() {
+  try {
+    return localStorage.getItem(SEND_MODE_KEY) === "auto" ? "auto" : "draft";
+  } catch {
+    return "draft";
+  }
+}
+function storeSendMode(mode) {
+  try {
+    if (mode === "auto") localStorage.setItem(SEND_MODE_KEY, "auto");
+    else localStorage.removeItem(SEND_MODE_KEY);
   } catch {
   }
 }
@@ -2042,12 +2128,16 @@ function createReadAloud(context, deps) {
     },
     voiceLanguage: () => deps.settings().voice.startsWith("zh") ? "zh" : "en",
     dictation: deps.dictation,
+    sendMode,
     handsFree: () => handsFreeOfferedHere() && switchOn(HANDS_FREE_KEY),
     boardStreaming: (scope) => context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.streaming,
     redraw: () => {
       redraw();
     }
   });
+  function sendMode() {
+    return model?.autoSend === true ? storedSendMode() : "draft";
+  }
   function redraw() {
     redrawComposer?.();
     redrawPage?.();
@@ -2242,11 +2332,11 @@ function createReadAloud(context, deps) {
   function askModel() {
     const call = context.callOperation;
     if (call === void 0) return;
-    model = { line: { text: "Checking which model Voice may use\u2026", severity: "info" }, blocksStart: false };
+    model = { line: { text: "Checking which model Voice may use\u2026", severity: "info" }, blocksStart: false, autoSend: model?.autoSend };
     call("conversation.status").then((answer) => {
       model = modelReadiness(answer);
     }, (error) => {
-      model = { line: { text: `Could not ask this machine which model Voice may use: ${describeError(error)}`, severity: "problem" }, blocksStart: false };
+      model = { line: { text: `Could not ask this machine which model Voice may use: ${describeError(error)}`, severity: "problem" }, blocksStart: false, autoSend: void 0 };
     }).finally(redraw);
   }
   function describeError(error) {
@@ -2289,6 +2379,7 @@ function createReadAloud(context, deps) {
         reading: conversation.isOn(scope) ? { active: false, line: void 0 } : { active: player.isReading(scope), line: player.status(scope) },
         readReplies: context.sessions === void 0 ? void 0 : readRepliesOn(),
         model: conversationView.kind === "unavailable" ? void 0 : model?.line,
+        sendMode: { mode: sendMode(), autoSend: model?.autoSend },
         conversation: conversationView,
         log: conversation.log(scope),
         handsFree: conversationView.kind !== "unavailable" && handsFreeOfferedHere() ? switchOn(HANDS_FREE_KEY) : void 0
@@ -2313,6 +2404,10 @@ function createReadAloud(context, deps) {
         },
         end: () => {
           conversation.end(scope);
+        },
+        chooseSendMode: (mode) => {
+          storeSendMode(mode);
+          redraw();
         },
         toggleHandsFree: () => {
           storeSwitch(HANDS_FREE_KEY, !switchOn(HANDS_FREE_KEY));

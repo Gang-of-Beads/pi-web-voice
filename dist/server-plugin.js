@@ -123,19 +123,38 @@ async function readLatestReply(port, ref) {
 // src/server/conversation.ts
 var CONVERSATION_SYSTEM_PROMPT = [
   "You talk with the owner of a coding agent's session about the agent's work. Rules:",
-  "1. They listen, they do not read. Speak two to four short sentences. No markdown, lists, code or long paths; name a file by its file name.",
+  "1. They listen, they do not read. Speak two to four short sentences of plain text. No markdown, lists, code or long paths; name a file by its file name.",
   "2. Report only what the agent's reply and the owner's instruction say. Never invent results, test outcomes, file names, numbers or success. If the reply does not say whether something worked, say that it does not say.",
   "3. If the reply asks the owner something or leaves a decision open, end with that question.",
   "4. Answer in the language of the owner's last spoken words, else in the reply's language: Chinese to Chinese speech.",
-  "5. When the owner gives the agent an instruction, write it as draft: their meaning, complete and self-contained, nothing they did not ask for. Set intent to propose (revise when it changes your previous draft), read the draft back briefly and ask whether to send it. Never say it was sent. When the owner drops the instruction, set intent to cancel.",
-  '6. Answer with JSON only: {"speak": string, "intent": "report" | "answer" | "propose" | "revise" | "cancel", "draft"?: string}. Use report for a summary of the reply and answer for anything else.',
+  "5. When the owner gives the agent an instruction, call set_draft with it: their meaning, complete and self-contained, nothing they did not ask for. Read the draft back briefly and ask whether to send it. Never say it was sent. When the owner drops the instruction, leave the draft as it is.",
+  "6. You act only through your tools; your text is only spoken. Call send_draft, when you have it, only when the owner clearly agreed to send the draft as it stands, or asked you to write it and send it at once (then call set_draft first, in the same answer); Voice says when it was sent. Without send_draft the owner sends the draft themselves.",
   "The first user message holds the session's context, not the owner's words; the owner's spoken words are the user messages after it."
 ].join("\n");
 var BRIEF_TASK = "The agent's run has ended. Report its final reply to the owner.";
 var TURN_TASK = "The owner is talking with you about this reply.";
 var MAX_TURNS = 10;
 var MAX_ANSWER_TOKENS = 400;
-var AUX_INTENTS = ["report", "answer", "propose", "revise", "cancel"];
+var SET_DRAFT_TOOL = {
+  name: "set_draft",
+  description: "Replace the owner's composer draft with an instruction for the agent, for the owner to check before it is sent. Voice keeps text the owner typed themselves and tells them instead.",
+  parameters: {
+    type: "object",
+    properties: { text: { type: "string", description: "The instruction, complete and self-contained, in the owner's language." } },
+    required: ["text"],
+    additionalProperties: false
+  }
+};
+var SEND_DRAFT_TOOL = {
+  name: "send_draft",
+  description: "Send the draft as it now stands in the owner's composer to the agent, as the owner's message. Only when the owner clearly agreed to send it.",
+  parameters: { type: "object", properties: {}, additionalProperties: false }
+};
+var TURN_TOOLS = {
+  draft: [SET_DRAFT_TOOL],
+  auto: [SET_DRAFT_TOOL, SEND_DRAFT_TOOL]
+};
+var SEND_MODES = ["draft", "auto"];
 function field2(value, key) {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
 }
@@ -158,7 +177,10 @@ function parseConversationRequest(input, operation) {
   if (typeof draft !== "string") throw new Error(`conversation.${operation} needs the draft as text.`);
   const utterance = nonEmptyString2(field2(input, "utterance"));
   if (operation === "turn" && utterance === void 0) throw new Error("conversation.turn needs what the reader said.");
-  return { id, cwd, turns: turns.slice(-MAX_TURNS), draft, utterance: operation === "turn" ? utterance : void 0 };
+  const rawMode = field2(input, "sendMode") ?? "draft";
+  const sendMode = SEND_MODES.find((mode) => mode === rawMode);
+  if (sendMode === void 0) throw new Error(`conversation.${operation} needs sendMode draft or auto.`);
+  return { id, cwd, turns: turns.slice(-MAX_TURNS), draft, utterance: operation === "turn" ? utterance : void 0, sendMode };
 }
 function latestExchange(messages) {
   const reply = latestReplyText(messages);
@@ -179,7 +201,7 @@ function conversationMessages(request, exchange) {
     quoted("The draft in the owner's composer:", request.draft, "(empty)"),
     request.utterance === void 0 ? BRIEF_TASK : TURN_TASK
   ].join("\n\n");
-  const spoken = request.turns.map((turn) => ({ role: turn.role === "owner" ? "user" : "assistant", text: turn.text }));
+  const spoken = request.turns.filter((turn) => turn.text.trim() !== "").map((turn) => ({ role: turn.role === "owner" ? "user" : "assistant", text: turn.text }));
   if (request.utterance !== void 0) spoken.push({ role: "user", text: request.utterance });
   const messages = [{ role: "user", text: context }];
   for (const message of spoken) {
@@ -191,21 +213,39 @@ ${message.text}`;
   }
   return messages;
 }
-function parseAuxReply(text) {
-  const trimmed = text.trim();
-  const unfenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/u.exec(trimmed)?.[1] ?? trimmed;
-  let parsed;
-  try {
-    parsed = JSON.parse(unfenced);
-  } catch {
-    return { speak: trimmed, intent: "answer" };
-  }
-  const speak = nonEmptyString2(field2(parsed, "speak"));
-  const intent = AUX_INTENTS.find((candidate) => candidate === field2(parsed, "intent"));
-  if (speak === void 0 || intent === void 0) return { speak: trimmed, intent: "answer" };
-  if (intent !== "propose" && intent !== "revise") return { speak, intent };
-  const draft = nonEmptyString2(field2(parsed, "draft"));
-  return draft === void 0 ? { speak, intent: "answer" } : { speak, intent, draft };
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function setDraftText(args) {
+  if (!isPlainObject(args) || Object.keys(args).some((key) => key !== "text")) return void 0;
+  return nonEmptyString2(field2(args, "text"));
+}
+function sendDraftArgumentsValid(args) {
+  return isPlainObject(args) && Object.keys(args).length === 0;
+}
+function auxActions(reply) {
+  const ignored = [];
+  const calls = reply.toolCalls ?? [];
+  const draftAt = calls.findIndex((call) => call.name === SET_DRAFT_TOOL.name && setDraftText(call.arguments) !== void 0);
+  let draft;
+  let send = false;
+  calls.forEach((call, index) => {
+    if (call.name === SET_DRAFT_TOOL.name) {
+      const text = setDraftText(call.arguments);
+      if (text === void 0) ignored.push({ tool: call.name, reason: "bad-arguments" });
+      else if (index !== draftAt) ignored.push({ tool: call.name, reason: "repeated" });
+      else draft = text;
+    } else if (call.name === SEND_DRAFT_TOOL.name) {
+      if (!sendDraftArgumentsValid(call.arguments)) ignored.push({ tool: call.name, reason: "bad-arguments" });
+      else if (send) ignored.push({ tool: call.name, reason: "repeated" });
+      else if (draftAt > index) ignored.push({ tool: call.name, reason: "send-before-draft" });
+      else send = true;
+    } else {
+      ignored.push({ tool: call.name, reason: "not-offered" });
+    }
+  });
+  for (const dropped of reply.droppedToolCalls ?? []) ignored.push({ tool: dropped.name, reason: dropped.reason });
+  return { ...draft === void 0 ? {} : { draft }, send, ignored };
 }
 async function conversationStatus(deps) {
   const { settings, models } = deps;
@@ -215,8 +255,8 @@ async function conversationStatus(deps) {
   const model = settings.model ?? granted[0]?.model;
   if (model === void 0) return { kind: "no-grant" };
   const state = granted.find((entry) => entry.model === model)?.state;
-  if (state === void 0) return { kind: "refused", model, reason: "not-granted" };
-  return state === "ready" ? { kind: "ready", model, reasoning: settings.reasoning } : { kind: "refused", model, reason: state };
+  if (state === void 0) return { kind: "refused", model, reason: "not-granted", autoSend: true };
+  return state === "ready" ? { kind: "ready", model, reasoning: settings.reasoning, autoSend: true } : { kind: "refused", model, reason: state, autoSend: true };
 }
 async function grantedModel(models, configured) {
   if (configured !== void 0) return configured;
@@ -237,12 +277,15 @@ async function answerConversation(deps, request, signal) {
     reasoning: settings.reasoning,
     system: CONVERSATION_SYSTEM_PROMPT,
     messages: conversationMessages(request, exchange),
-    maxTokens: MAX_ANSWER_TOKENS
+    maxTokens: MAX_ANSWER_TOKENS,
+    ...request.utterance === void 0 ? {} : { tools: TURN_TOOLS[request.sendMode] }
   }, signal);
   if (reply.kind === "refused") return { kind: "refused", model, reason: reply.reason };
   if (reply.kind === "failed") return { kind: "failed", message: reply.message };
-  if (reply.text.trim() === "") return { kind: "failed", message: "The model answered with nothing." };
-  return { kind: "answered", ...parseAuxReply(reply.text) };
+  const actions = auxActions(reply);
+  const speak = reply.text.trim();
+  if (speak === "" && actions.draft === void 0 && !actions.send && actions.ignored.length === 0) return { kind: "failed", message: "The model answered with nothing." };
+  return { kind: "answered", speak, ...actions };
 }
 function conversationAnswerJson(answer) {
   return { ...answer };

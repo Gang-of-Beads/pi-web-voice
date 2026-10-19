@@ -1,5 +1,6 @@
 import type { ComposerStatusLine, HtmlTemplateTag, PluginButton, PluginHostUi } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
 import type { ConversationLogEntry } from "./conversation.js";
+import type { SendMode } from "./lib/conversationStep.js";
 
 /**
  * The Voice page (Go to → Voice), drawn for the session on screen: this
@@ -29,6 +30,11 @@ export interface VoicePageView {
   /** The model line; undefined while the conversation is unavailable here. */
   readonly model: ComposerStatusLine | undefined;
   readonly conversation: VoicePageConversation;
+  /**
+   * The send mode turns use, and whether Auto send is offered: true selectable,
+   * false the machine's Voice is too old for it, undefined no model to ask.
+   */
+  readonly sendMode: { readonly mode: SendMode; readonly autoSend: boolean | undefined };
   readonly log: readonly ConversationLogEntry[] | undefined;
   /** The hands-free switch; undefined where this device class has not passed the owner's test. */
   readonly handsFree: boolean | undefined;
@@ -42,6 +48,8 @@ export interface VoicePageActions {
   readonly stopReading: () => void;
   readonly start: () => void;
   readonly end: () => void;
+  /** Keep this device's send mode; it applies from the next turn. */
+  readonly chooseSendMode: (mode: SendMode) => void;
   readonly toggleHandsFree: () => void;
 }
 
@@ -64,6 +72,7 @@ const LOG_LABELS: Readonly<Record<ConversationLogEntry["kind"], string>> = {
   voice: "Voice",
   "draft-written": "Draft written",
   sent: "Sent to the agent",
+  ignored: "Tool call ignored",
 };
 
 export function renderVoicePage(html: HtmlTemplateTag, ui: PluginHostUi | undefined, view: VoicePageView, actions: VoicePageActions) {
@@ -123,10 +132,10 @@ export function renderVoicePage(html: HtmlTemplateTag, ui: PluginHostUi | undefi
           ? statusLine(view.conversation.line)
           : html`<fieldset>
               <legend>Send mode</legend>
-              <label class="option"><input type="radio" name="pi-voice-send-mode" checked><span>Draft</span>
+              <label class="option"><input type="radio" name="pi-voice-send-mode" .checked=${view.sendMode.mode === "draft"} @change=${() => { actions.chooseSendMode("draft"); }}><span>Draft</span>
                 <span class="note">Voice writes what you agree on into the draft; you send it with Send, or by saying "send it" (发送).</span></label>
-              <label class="option disabled"><input type="radio" name="pi-voice-send-mode" disabled><span>Auto send</span>
-                <span class="note">Voice may also send the draft when you agree. Needs a newer PI WEB.</span></label>
+              <label class=${view.sendMode.autoSend === true ? "option" : "option disabled"}><input type="radio" name="pi-voice-send-mode" .checked=${view.sendMode.mode === "auto"} ?disabled=${view.sendMode.autoSend !== true} @change=${() => { actions.chooseSendMode("auto"); }}><span>Auto send</span>
+                <span class="note">Voice may also send the draft when it judges you agreed, and says what it sent.${view.sendMode.autoSend === false ? " Needs a newer Voice on this machine." : ""} Changes apply from your next words.</span></label>
             </fieldset>
             <div class="actions">${view.conversation.kind === "on"
               ? button({ label: "End conversation", run: actions.end })
