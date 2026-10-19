@@ -1390,7 +1390,9 @@ function createReadAloud(context, deps) {
   ];
   const icons = {
     speaker: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>`,
-    stop: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`
+    stop: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`,
+    rowSpeaker: svg`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>`,
+    rowStop: svg`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`
   };
   function engineLabel() {
     const settings = deps.settings();
@@ -1462,8 +1464,36 @@ function createReadAloud(context, deps) {
       if (!wasReading) openDialog(scope);
     }
   };
+  function rowScope(row) {
+    return { machineId: row.machineId, sessionId: row.sessionId };
+  }
+  function rowSource(row) {
+    return { kind: "message", messageId: row.messageId };
+  }
+  const messageAction = {
+    id: "read-aloud",
+    title: "Read aloud",
+    icon: icons.rowSpeaker,
+    roles: ["assistant"],
+    available: (row) => {
+      ownMachineId ??= row.machineId;
+      rememberCwd(rowScope(row), row.cwd);
+      return engine() !== void 0 && !row.streaming;
+    },
+    presentation: (row) => player.isReading(rowScope(row), rowSource(row)) ? { title: "Stop reading", icon: icons.rowStop, pressed: true } : { pressed: false },
+    run: (row) => {
+      engine()?.unlock();
+      if (player.isReading(rowScope(row), rowSource(row))) {
+        player.voiceTapped();
+        return;
+      }
+      const text = row.text;
+      player.read({ scope: rowScope(row), source: rowSource(row), words: () => Promise.resolve({ kind: "speak", text }), onChange: row.requestUpdate });
+    }
+  };
   return {
     composer,
+    messageAction,
     micOpened: () => {
       player.micOpened();
     },
@@ -1582,7 +1612,8 @@ var plugin = {
             readAloud.micOpened();
             await runFor(composer).controller.toggle(config);
           }
-        }, readAloud.composer]
+        }, readAloud.composer],
+        messageActions: [readAloud.messageAction]
       },
       dispose: () => {
         unsubscribe?.();

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Read replies aloud.** A **Voice** button beside **Dictate** opens "Voice on this device": **Read replies aloud** (per device, off by default) reads the last reply when a run of the session on screen completes, says one line when it failed, and stays silent when it was stopped; **Read the last reply** reads it now. Replies are read as sentences (code, tables and links are summarised), stop after `speech.maxChars` (700) characters, and are spoken by the Azure voice `speech.voice` (`zh-CN-XiaoxiaoNeural`) with the existing token, or the browser's own voice without Azure Speech. A new run, Stop, dictation, leaving the session or the page going to the background stops speech. Needs a PI WEB release newer than 2.202610.14.
+- **Read aloud on a message.** Each assistant message has a **Read aloud** button left of Copy that reads that message and turns into a stop button while it plays. Needs a PI WEB release newer than 2.202610.14; older releases do not draw it.
 
 ## 0.1.0
 

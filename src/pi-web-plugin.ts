@@ -19,7 +19,7 @@ import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
  * text lands through the same insert path the keyboard uses, and its
  * configuration is the plugin's own namespaced block rather than a pair of
  * keys the core contract had to name. Reading replies aloud (readAloud.ts)
- * adds the Voice control beside Dictate.
+ * adds the Voice control beside Dictate and a Read aloud button on replies.
  */
 
 /**
@@ -127,6 +127,7 @@ const plugin: PiWebPlugin = {
             await runFor(composer).controller.toggle(config);
           },
         }, readAloud.composer],
+        messageActions: [readAloud.messageAction],
       },
       dispose: () => {
         unsubscribe?.();

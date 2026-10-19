@@ -72,7 +72,9 @@ The **Voice** button (a speaker) sits beside **Dictate**. Tap it to open **Voice
 - **Read replies aloud** (off until you turn it on): when a run of the session on screen ends, this device reads its last reply. The choice belongs to this browser; another phone or computer has its own. Only a page that is on screen speaks, and a run another device asked for is not read here.
 - **Read the last reply**: reads the session's last reply now.
 
-While something is read, the button shows a stop mark and a tap stops it; the composer's status line says what is going on. The button looks pressed while **Read replies aloud** is on.
+Each assistant message also has a **Read aloud** button (a speaker, left of Copy) that reads that message; while it reads, the button shows a stop mark and a tap stops it. A reply still being written has no such button yet. Reading another message, or a reply that ends, replaces what was being read.
+
+While something is read, the Voice button shows a stop mark and a tap stops it; the composer's status line says what is going on. The button looks pressed while **Read replies aloud** is on.
 
 What is read, and what is not:
 

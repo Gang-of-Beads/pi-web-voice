@@ -1,5 +1,5 @@
-import type { ComposerContribution, ComposerRuntimeContext, ComposerStatusLine, PluginActivationContext, PluginDialogHandle, SessionFactScope, SessionRunEndedFact } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
-import { ReadAloudPlayer, sameScope, type ReadingWords, type SpeechEngine, type SpeechScope } from "./lib/readAloudPlayer.js";
+import type { ComposerContribution, ComposerRuntimeContext, ComposerStatusLine, MessageActionContribution, MessageActionRow, PluginActivationContext, PluginDialogHandle, SessionFactScope, SessionRunEndedFact } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
+import { ReadAloudPlayer, sameScope, type ReadingSource, type ReadingWords, type SpeechEngine, type SpeechScope } from "./lib/readAloudPlayer.js";
 import { runEndReading, type RunEndReading } from "./lib/playbackStep.js";
 import { runFailedSentence } from "./lib/speakableText.js";
 import { createAzureSpeechEngine, createBrowserSpeechEngine } from "./lib/speechEngines.js";
@@ -8,12 +8,13 @@ import type { LatestReply } from "./server/latestReply.js";
 import type { ReadAloudSettings } from "./voiceSettings.js";
 
 /**
- * Reading replies aloud: the composer's Voice control and its dialog, and the
- * auto-read that follows runs ending on screen.
+ * Reading replies aloud: the composer's Voice control and its dialog, the
+ * "Read aloud" button on assistant messages, and the auto-read that follows
+ * runs ending on screen.
  *
  * Only the session on screen speaks, and only on this plugin copy's own
  * machine: with several machines every copy hears every fact, and the copy
- * whose composer the host draws is the one that answers.
+ * whose composer and message rows the host draws is the one that answers.
  * "Read replies aloud" is this device's choice, kept in this browser, off
  * until the reader turns it on.
  */
@@ -22,6 +23,7 @@ const READ_REPLIES_KEY = "pi-web-voice.read-replies";
 
 export interface ReadAloud {
   readonly composer: ComposerContribution;
+  readonly messageAction: MessageActionContribution;
   /** The microphone is opening (Dictate): speech stops so it does not dictate itself. */
   micOpened(): void;
   dispose(): void;
@@ -189,6 +191,8 @@ export function createReadAloud(context: PluginActivationContext, deps: {
   const icons = {
     speaker: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>`,
     stop: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`,
+    rowSpeaker: svg`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>`,
+    rowStop: svg`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`,
   };
 
   function engineLabel(): string {
@@ -264,8 +268,41 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     },
   };
 
+  function rowScope(row: MessageActionRow): SpeechScope {
+    return { machineId: row.machineId, sessionId: row.sessionId };
+  }
+
+  function rowSource(row: MessageActionRow): ReadingSource {
+    return { kind: "message", messageId: row.messageId };
+  }
+
+  const messageAction: MessageActionContribution = {
+    id: "read-aloud",
+    title: "Read aloud",
+    icon: icons.rowSpeaker,
+    roles: ["assistant"],
+    available: (row) => {
+      ownMachineId ??= row.machineId;
+      rememberCwd(rowScope(row), row.cwd);
+      return engine() !== undefined && !row.streaming;
+    },
+    presentation: (row) => (player.isReading(rowScope(row), rowSource(row))
+      ? { title: "Stop reading", icon: icons.rowStop, pressed: true }
+      : { pressed: false }),
+    run: (row) => {
+      engine()?.unlock();
+      if (player.isReading(rowScope(row), rowSource(row))) {
+        player.voiceTapped();
+        return;
+      }
+      const text = row.text;
+      player.read({ scope: rowScope(row), source: rowSource(row), words: () => Promise.resolve({ kind: "speak", text }), onChange: row.requestUpdate });
+    },
+  };
+
   return {
     composer,
+    messageAction,
     micOpened: () => { player.micOpened(); },
     dispose: () => {
       for (const unsubscribe of unsubscribers) unsubscribe?.();
