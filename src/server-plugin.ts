@@ -1,5 +1,6 @@
 import type { JsonValue, PiWebServerPlugin, ServerPluginHealth } from "@gang-of-beads/pi-web-plugin-api/server-plugin-api";
 import { createAzureSpeechTokenService, resolveAzureSpeechKey, type AzureSpeechKeySource } from "./server/azureSpeechToken.js";
+import { createStreamingTokenService, resolveStreamingToken, type StreamingTokenSource } from "./server/streamingToken.js";
 import { parseLatestReplyInput, readLatestReply } from "./server/latestReply.js";
 import { answerConversation, conversationAnswerJson, conversationStatus, parseConversationRequest } from "./server/conversation.js";
 import { parseConversationSettings, type ConversationSettings } from "./voiceSettings.js";
@@ -12,7 +13,9 @@ import { parseConversationSettings, type ConversationSettings } from "./voiceSet
  * nothing. The page therefore needs a credential - but not the subscription
  * key, which could be used for anything and would be readable by anyone who
  * opened the developer tools. The key stays here and the page gets a token
- * that expires, for the live socket and the whole-clip upload alike.
+ * that expires, for the live socket and the whole-clip upload alike:
+ * `speech.token` for Azure Speech, `speech.streamToken` for an OpenAI
+ * Realtime compatible service or Deepgram (server/streamingToken.ts).
  *
  * Unconfigured is a state, not a failure: the operation says the feature is
  * not configured, and why, rather than pretending to have minted something.
@@ -62,7 +65,12 @@ function conversationProblem(settings: ConversationSettings, hasModels: boolean)
   return settings.configured && !hasModels ? NO_GRANT_MESSAGE : undefined;
 }
 
-function withConversationProblem(health: ServerPluginHealth, problem: string | undefined): ServerPluginHealth {
+/** What live transcription is missing on this machine, when its protocol's token is minted here. */
+function streamingProblem(source: StreamingTokenSource): string | undefined {
+  return source.kind === "missing" ? source.message : undefined;
+}
+
+function withProblem(health: ServerPluginHealth, problem: string | undefined): ServerPluginHealth {
   if (problem === undefined) return health;
   return { status: "degraded", message: health.message === undefined ? problem : `${health.message} ${problem}` };
 }
@@ -75,14 +83,24 @@ const plugin: PiWebServerPlugin = {
     const source = resolveAzureSpeechKey(context.settings, context.serverSettings);
     const conversationSettings = parseConversationSettings(context.settings);
     const conversationDeps = { transcripts: context.ports?.sessionTranscripts, models: context.ports?.models, settings: conversationSettings };
+    const streamingTokens = createStreamingTokenService();
+    const streamingSource = resolveStreamingToken(context.settings, context.serverSettings);
     const keyHealth = KEY_SOURCE_HEALTH[source.kind];
-    const health = withConversationProblem(keyHealth, conversationProblem(conversationSettings, conversationDeps.models !== undefined));
+    const health = withProblem(
+      withProblem(keyHealth, streamingProblem(streamingSource)),
+      conversationProblem(conversationSettings, conversationDeps.models !== undefined),
+    );
     return {
       operations: {
         "speech.token": async (): Promise<JsonValue> => {
           if (!("config" in source)) return { configured: false, reason: keyHealth.message ?? "Azure Speech is not configured on this machine." };
           const token = await service.issue(source.config);
           return { configured: true, token, region: source.config.region, expiresInSeconds: 540 };
+        },
+        "speech.streamToken": async (): Promise<JsonValue> => {
+          if (streamingSource.kind === "missing") return { configured: false, reason: streamingSource.message };
+          if (streamingSource.kind === "not-minted") return { configured: false, reason: "This machine mints no streaming token: its live transcription is Azure Speech or not configured." };
+          return { configured: true, protocol: streamingSource.config.protocol, token: await streamingTokens.issue(streamingSource.config) };
         },
         "reply.latest": async (input): Promise<JsonValue> => ({ ...await readLatestReply(context.ports?.sessionTranscripts, parseLatestReplyInput(input)) }),
         "conversation.brief": async (input, { signal }): Promise<JsonValue> => conversationAnswerJson(await answerConversation(conversationDeps, parseConversationRequest(input, "brief"), signal)),

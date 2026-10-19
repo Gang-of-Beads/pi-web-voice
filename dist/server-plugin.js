@@ -43,6 +43,134 @@ function resolveAzureSpeechKey(settings, serverSettings) {
   return { kind: serverSettings === void 0 ? "no-key-older-host" : "no-key" };
 }
 
+// src/voiceSettings.ts
+var protocols = ["browser", "openai-realtime", "deepgram", "azure-speech"];
+var CONVERSATION_REASONING = ["off", "minimal", "low"];
+function parseConversationSettings(settings) {
+  const conversation = settings?.["conversation"];
+  if (conversation === void 0) return { kind: "valid", configured: false, model: void 0, reasoning: "off" };
+  if (typeof conversation !== "object" || conversation === null) return { kind: "invalid", message: "plugins.voice.settings.conversation must be an object." };
+  const record = { ...conversation };
+  const model = record["model"];
+  const reasoning = record["reasoning"] ?? "off";
+  if (model !== void 0 && (typeof model !== "string" || !model.includes("/"))) {
+    return { kind: "invalid", message: "plugins.voice.settings.conversation.model must be provider/model-id." };
+  }
+  const allowed = CONVERSATION_REASONING.find((candidate) => candidate === reasoning);
+  if (allowed === void 0) return { kind: "invalid", message: "plugins.voice.settings.conversation.reasoning must be off, minimal or low." };
+  return { kind: "valid", configured: true, model, reasoning: allowed };
+}
+function parseStreaming(value) {
+  if (typeof value !== "object" || value === null) return void 0;
+  const record = { ...value };
+  const protocol = record["protocol"];
+  if (typeof protocol !== "string" || !isProtocol(protocol)) return void 0;
+  const url = record["url"];
+  const model = record["model"];
+  const language = record["language"];
+  return {
+    protocol,
+    ...typeof url === "string" ? { url } : {},
+    ...typeof model === "string" ? { model } : {},
+    ...typeof language === "string" ? { language } : {}
+  };
+}
+function isProtocol(value) {
+  return protocols.some((candidate) => candidate === value);
+}
+
+// src/server/streamingToken.ts
+var PRIVATE_KEY_PATH = "plugins.voice.serverSettings.streaming.key";
+function nonEmpty(value) {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : void 0;
+}
+var NEEDS_MODEL = {
+  "openai-realtime": "a transcription model such as gpt-4o-transcribe",
+  deepgram: void 0
+};
+function resolveStreamingToken(settings, serverSettings) {
+  const streaming = parseStreaming(settings["streaming"]);
+  if (streaming === void 0 || streaming.protocol === "azure-speech") return { kind: "not-minted" };
+  if (streaming.protocol === "browser") {
+    return { kind: "missing", message: "Live transcription: the browser's own recogniser is not supported; set plugins.voice.settings.streaming.protocol to azure-speech, openai-realtime or deepgram." };
+  }
+  const protocol = streaming.protocol;
+  const missing = [];
+  const url = nonEmpty(streaming.url);
+  if (url === void 0) missing.push("plugins.voice.settings.streaming.url");
+  const model = nonEmpty(streaming.model);
+  const modelNeed = NEEDS_MODEL[protocol];
+  if (model === void 0 && modelNeed !== void 0) missing.push(`plugins.voice.settings.streaming.model (${modelNeed})`);
+  const key = nonEmpty(field(serverSettings?.["streaming"], "key"));
+  if (serverSettings === void 0) {
+    return { kind: "missing", message: `Live transcription through ${protocol}: this PI WEB does not pass private settings to plugins, so ${PRIVATE_KEY_PATH} cannot be read. Upgrade PI WEB.` };
+  }
+  if (key === void 0) missing.push(PRIVATE_KEY_PATH);
+  if (url === void 0 || key === void 0 || missing.length > 0) {
+    return { kind: "missing", message: `Live transcription through ${protocol} needs ${missing.join(" and ")}.` };
+  }
+  return { kind: "ready", config: { protocol, url, key, model, language: nonEmpty(streaming.language) } };
+}
+function httpsUrl(socketUrl) {
+  const url = new URL(socketUrl);
+  url.protocol = url.protocol === "ws:" ? "http:" : "https:";
+  url.search = "";
+  url.hash = "";
+  return url;
+}
+function clientSecretsUrl(socketUrl) {
+  const url = httpsUrl(socketUrl);
+  url.pathname = `${url.pathname.replace(/\/+$/u, "")}/client_secrets`;
+  return url.toString();
+}
+function deepgramGrantUrl(socketUrl) {
+  return new URL("/v1/auth/grant", httpsUrl(socketUrl).origin).toString();
+}
+function field(value, key) {
+  return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
+}
+var MINT_REQUESTS = {
+  "openai-realtime": (config) => ({
+    url: clientSecretsUrl(config.url),
+    init: {
+      method: "POST",
+      headers: { Authorization: `Bearer ${config.key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        expires_after: { anchor: "created_at", seconds: 600 },
+        session: {
+          type: "transcription",
+          audio: {
+            input: {
+              format: { type: "audio/pcm", rate: 24e3 },
+              transcription: { model: config.model, ...config.language === void 0 ? {} : { language: config.language } },
+              turn_detection: { type: "server_vad" }
+            }
+          }
+        }
+      })
+    },
+    // The beta transcription-session endpoint answered `client_secret.value`; a compatible server may still.
+    token: (answer) => field(answer, "value") ?? field(field(answer, "client_secret"), "value")
+  }),
+  deepgram: (config) => ({
+    url: deepgramGrantUrl(config.url),
+    init: { method: "POST", headers: { Authorization: `Token ${config.key}` } },
+    token: (answer) => field(answer, "access_token")
+  })
+};
+function createStreamingTokenService(fetchImpl = fetch) {
+  return {
+    issue: async (config) => {
+      const request = MINT_REQUESTS[config.protocol](config);
+      const response = await fetchImpl(request.url, request.init);
+      if (!response.ok) throw new Error(`The ${config.protocol} token request failed with status ${String(response.status)}`);
+      const token = request.token(await response.json());
+      if (typeof token !== "string" || token === "") throw new Error(`The ${config.protocol} token answer carried no token`);
+      return token;
+    }
+  };
+}
+
 // node_modules/@gang-of-beads/pi-web-plugin-api/dist/shared/apiTypes.js
 var PI_WEB_CAPABILITIES = {
   pluginLifecycle: "plugins.lifecycle",
@@ -71,25 +199,25 @@ var EFFECTIVE_CAPABILITY_REQUIREMENTS = {
 var SESSION_TRANSCRIPTS_NOT_READY = "session-transcripts-not-ready";
 
 // src/server/latestReply.ts
-function field(value, key) {
+function field2(value, key) {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
 }
 function messageText(message) {
-  const content = field(message, "content");
+  const content = field2(message, "content");
   if (typeof content === "string") return content.trim();
   if (!Array.isArray(content)) return "";
   return content.flatMap((part) => {
-    const text = field(part, "text");
-    return field(part, "type") === "text" && typeof text === "string" && text.trim() !== "" ? [text.trim()] : [];
+    const text = field2(part, "text");
+    return field2(part, "type") === "text" && typeof text === "string" && text.trim() !== "" ? [text.trim()] : [];
   }).join("\n\n");
 }
 function isFailedAttempt(message) {
-  return field(message, "stopReason") === "error" && field(message, "stoppedBy") !== "you";
+  return field2(message, "stopReason") === "error" && field2(message, "stoppedBy") !== "you";
 }
 function latestReplyText(messages) {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    const role = field(message, "role");
+    const role = field2(message, "role");
     if (role === "user") break;
     if (role !== "assistant" || isFailedAttempt(message)) continue;
     const text = messageText(message);
@@ -98,8 +226,8 @@ function latestReplyText(messages) {
   return { kind: "no-text" };
 }
 function parseLatestReplyInput(input) {
-  const sessionId = field(input, "sessionId");
-  const cwd = field(input, "cwd");
+  const sessionId = field2(input, "sessionId");
+  const cwd = field2(input, "cwd");
   if (typeof sessionId !== "string" || sessionId === "" || typeof cwd !== "string" || cwd === "") {
     throw new Error("reply.latest needs a sessionId and a cwd.");
   }
@@ -156,39 +284,39 @@ var TURN_TOOLS = {
   auto: [SET_DRAFT_TOOL, SEND_DRAFT_TOOL]
 };
 var SEND_MODES = ["draft", "auto"];
-function field2(value, key) {
+function field3(value, key) {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
 }
 function nonEmptyString2(value) {
   return typeof value === "string" && value.trim() !== "" ? value.trim() : void 0;
 }
 function parseConversationRequest(input, operation) {
-  const id = nonEmptyString2(field2(input, "sessionId"));
-  const cwd = nonEmptyString2(field2(input, "cwd"));
+  const id = nonEmptyString2(field3(input, "sessionId"));
+  const cwd = nonEmptyString2(field3(input, "cwd"));
   if (id === void 0 || cwd === void 0) throw new Error(`conversation.${operation} needs a sessionId and a cwd.`);
-  const rawTurns = field2(input, "turns") ?? [];
+  const rawTurns = field3(input, "turns") ?? [];
   if (!Array.isArray(rawTurns)) throw new Error(`conversation.${operation} needs turns as a list.`);
   const turns = rawTurns.map((turn) => {
-    const role = field2(turn, "role");
-    const text = field2(turn, "text");
+    const role = field3(turn, "role");
+    const text = field3(turn, "text");
     if (role !== "owner" && role !== "voice" || typeof text !== "string") throw new Error(`conversation.${operation} turns need a role (owner or voice) and a text.`);
     return { role, text };
   });
-  const draft = field2(input, "draft") ?? "";
+  const draft = field3(input, "draft") ?? "";
   if (typeof draft !== "string") throw new Error(`conversation.${operation} needs the draft as text.`);
-  const utterance = nonEmptyString2(field2(input, "utterance"));
+  const utterance = nonEmptyString2(field3(input, "utterance"));
   if (operation === "turn" && utterance === void 0) throw new Error("conversation.turn needs what the reader said.");
-  const rawMode = field2(input, "sendMode") ?? "draft";
+  const rawMode = field3(input, "sendMode") ?? "draft";
   const sendMode = SEND_MODES.find((mode) => mode === rawMode);
   if (sendMode === void 0) throw new Error(`conversation.${operation} needs sendMode draft or auto.`);
-  const rawOutcomes = field2(input, "toolOutcomes") ?? [];
+  const rawOutcomes = field3(input, "toolOutcomes") ?? [];
   if (!Array.isArray(rawOutcomes) || rawOutcomes.some((line) => typeof line !== "string")) throw new Error(`conversation.${operation} needs toolOutcomes as a list of text.`);
   const toolOutcomes = operation === "turn" ? rawOutcomes.flatMap((line) => line.trim() === "" ? [] : [line.trim()]).slice(0, MAX_TOOL_OUTCOMES) : [];
   return { id, cwd, turns: turns.slice(-MAX_TURNS), draft, utterance: operation === "turn" ? utterance : void 0, sendMode, toolOutcomes };
 }
 function latestExchange(messages) {
   const reply = latestReplyText(messages);
-  const lastUser = [...messages].reverse().find((message) => field2(message, "role") === "user");
+  const lastUser = [...messages].reverse().find((message) => field3(message, "role") === "user");
   const instruction = lastUser === void 0 ? "" : messageText(lastUser);
   return { instruction: instruction === "" ? void 0 : instruction, reply: reply.kind === "reply" ? reply.text : void 0 };
 }
@@ -223,7 +351,7 @@ function isPlainObject(value) {
 }
 function setDraftText(args) {
   if (!isPlainObject(args) || Object.keys(args).some((key) => key !== "text")) return void 0;
-  return nonEmptyString2(field2(args, "text"));
+  return nonEmptyString2(field3(args, "text"));
 }
 function sendDraftArgumentsValid(args) {
   return isPlainObject(args) && Object.keys(args).length === 0;
@@ -296,45 +424,28 @@ function conversationAnswerJson(answer) {
   return { ...answer };
 }
 
-// src/voiceSettings.ts
-var CONVERSATION_REASONING = ["off", "minimal", "low"];
-function parseConversationSettings(settings) {
-  const conversation = settings?.["conversation"];
-  if (conversation === void 0) return { kind: "valid", configured: false, model: void 0, reasoning: "off" };
-  if (typeof conversation !== "object" || conversation === null) return { kind: "invalid", message: "plugins.voice.settings.conversation must be an object." };
-  const record = { ...conversation };
-  const model = record["model"];
-  const reasoning = record["reasoning"] ?? "off";
-  if (model !== void 0 && (typeof model !== "string" || !model.includes("/"))) {
-    return { kind: "invalid", message: "plugins.voice.settings.conversation.model must be provider/model-id." };
-  }
-  const allowed = CONVERSATION_REASONING.find((candidate) => candidate === reasoning);
-  if (allowed === void 0) return { kind: "invalid", message: "plugins.voice.settings.conversation.reasoning must be off, minimal or low." };
-  return { kind: "valid", configured: true, model, reasoning: allowed };
-}
-
 // src/server-plugin.ts
-var PRIVATE_KEY_PATH = "plugins.voice.serverSettings.azureSpeech.key";
+var PRIVATE_KEY_PATH2 = "plugins.voice.serverSettings.azureSpeech.key";
 var PUBLIC_KEY_PATH = "plugins.voice.settings.azureSpeech.key";
 var KEY_SOURCE_HEALTH = {
   "server-settings": { status: "healthy" },
   "server-settings-and-public-copy": {
     status: "degraded",
-    message: `A copy of the Azure Speech key is still in ${PUBLIC_KEY_PATH}, which browsers can read. Remove it; the key in ${PRIVATE_KEY_PATH} is the one used.`
+    message: `A copy of the Azure Speech key is still in ${PUBLIC_KEY_PATH}, which browsers can read. Remove it; the key in ${PRIVATE_KEY_PATH2} is the one used.`
   },
   "public-settings": {
     status: "degraded",
-    message: `The Azure Speech key is in ${PUBLIC_KEY_PATH}, which browsers can read. Move it to ${PRIVATE_KEY_PATH}.`
+    message: `The Azure Speech key is in ${PUBLIC_KEY_PATH}, which browsers can read. Move it to ${PRIVATE_KEY_PATH2}.`
   },
   "public-settings-on-older-host": {
     status: "degraded",
-    message: `The Azure Speech key is in ${PUBLIC_KEY_PATH}, which browsers can read, and this PI WEB does not pass private settings to plugins. Upgrade PI WEB, then move the key to ${PRIVATE_KEY_PATH}.`
+    message: `The Azure Speech key is in ${PUBLIC_KEY_PATH}, which browsers can read, and this PI WEB does not pass private settings to plugins. Upgrade PI WEB, then move the key to ${PRIVATE_KEY_PATH2}.`
   },
   "no-region": { status: "healthy", message: "Azure Speech is not configured on this machine: plugins.voice.settings.azureSpeech.region is not set." },
-  "no-key": { status: "degraded", message: `No Azure Speech key is configured on this machine: set ${PRIVATE_KEY_PATH}.` },
+  "no-key": { status: "degraded", message: `No Azure Speech key is configured on this machine: set ${PRIVATE_KEY_PATH2}.` },
   "no-key-older-host": {
     status: "degraded",
-    message: `This PI WEB does not pass private settings to plugins, so ${PRIVATE_KEY_PATH} cannot be read. Upgrade PI WEB.`
+    message: `This PI WEB does not pass private settings to plugins, so ${PRIVATE_KEY_PATH2} cannot be read. Upgrade PI WEB.`
   }
 };
 var NO_GRANT_MESSAGE = "Conversation needs a model granted to Voice in config (plugins.voice.models).";
@@ -342,7 +453,10 @@ function conversationProblem(settings, hasModels) {
   if (settings.kind === "invalid") return settings.message;
   return settings.configured && !hasModels ? NO_GRANT_MESSAGE : void 0;
 }
-function withConversationProblem(health, problem) {
+function streamingProblem(source) {
+  return source.kind === "missing" ? source.message : void 0;
+}
+function withProblem(health, problem) {
   if (problem === void 0) return health;
   return { status: "degraded", message: health.message === void 0 ? problem : `${health.message} ${problem}` };
 }
@@ -354,14 +468,24 @@ var plugin = {
     const source = resolveAzureSpeechKey(context.settings, context.serverSettings);
     const conversationSettings = parseConversationSettings(context.settings);
     const conversationDeps = { transcripts: context.ports?.sessionTranscripts, models: context.ports?.models, settings: conversationSettings };
+    const streamingTokens = createStreamingTokenService();
+    const streamingSource = resolveStreamingToken(context.settings, context.serverSettings);
     const keyHealth = KEY_SOURCE_HEALTH[source.kind];
-    const health = withConversationProblem(keyHealth, conversationProblem(conversationSettings, conversationDeps.models !== void 0));
+    const health = withProblem(
+      withProblem(keyHealth, streamingProblem(streamingSource)),
+      conversationProblem(conversationSettings, conversationDeps.models !== void 0)
+    );
     return {
       operations: {
         "speech.token": async () => {
           if (!("config" in source)) return { configured: false, reason: keyHealth.message ?? "Azure Speech is not configured on this machine." };
           const token = await service.issue(source.config);
           return { configured: true, token, region: source.config.region, expiresInSeconds: 540 };
+        },
+        "speech.streamToken": async () => {
+          if (streamingSource.kind === "missing") return { configured: false, reason: streamingSource.message };
+          if (streamingSource.kind === "not-minted") return { configured: false, reason: "This machine mints no streaming token: its live transcription is Azure Speech or not configured." };
+          return { configured: true, protocol: streamingSource.config.protocol, token: await streamingTokens.issue(streamingSource.config) };
         },
         "reply.latest": async (input) => ({ ...await readLatestReply(context.ports?.sessionTranscripts, parseLatestReplyInput(input)) }),
         "conversation.brief": async (input, { signal }) => conversationAnswerJson(await answerConversation(conversationDeps, parseConversationRequest(input, "brief"), signal)),

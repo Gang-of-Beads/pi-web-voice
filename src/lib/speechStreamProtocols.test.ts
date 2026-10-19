@@ -80,9 +80,9 @@ describe("choosing how to stream", () => {
    * without saying so: silently dictating into a different service than the
    * one an install chose is worse than not dictating at all.
    */
-  it("refuses the browser's own recogniser because this version streams only to Azure Speech", () => {
+  it("refuses the browser's own recogniser", () => {
     expect(resolveSpeechStreaming({ protocol: "browser" }))
-      .toEqual({ kind: "unavailable", reason: "This version streams only to Azure Speech." });
+      .toEqual({ kind: "unavailable", reason: "The browser's own recogniser is not supported; set streaming.protocol to azure-speech, openai-realtime or deepgram." });
   });
 
   it("uses the Azure Speech socket once it has a url; the token comes from the plugin's server half", () => {
@@ -102,9 +102,11 @@ describe("choosing how to stream", () => {
       .toEqual({ kind: "unavailable", reason: "Streaming transcription needs a socket url." });
   });
 
-  it("refuses a protocol this version has no socket client for", () => {
-    expect(resolveSpeechStreaming({ protocol: "openai-realtime", url: "wss://api.openai.com/v1/realtime" }))
-      .toEqual({ kind: "unavailable", reason: "This version streams only to Azure Speech." });
+  it("streams to an OpenAI Realtime socket as configured, and to Deepgram with its model and language", () => {
+    expect(resolveSpeechStreaming({ protocol: "openai-realtime", url: "wss://api.openai.com/v1/realtime", model: "gpt-4o-transcribe" }, "en-US"))
+      .toEqual({ kind: "socket", protocol: "openai-realtime", url: "wss://api.openai.com/v1/realtime", deltaMode: "append" });
+    expect(resolveSpeechStreaming({ protocol: "deepgram", url: "wss://api.deepgram.com/v1/listen", model: "nova-3" }, "zh-CN"))
+      .toEqual({ kind: "socket", protocol: "deepgram", url: "wss://api.deepgram.com/v1/listen?model=nova-3&language=zh-CN", deltaMode: "replace" });
   });
 
   it("has nothing to do when streaming was never configured", () => {

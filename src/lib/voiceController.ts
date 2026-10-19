@@ -1,6 +1,7 @@
 import type { PiWebSpeechToTextConfig, WholeClipAuthorization } from "./voiceConfig.js";
 import { chooseDictationRoute, type DictationRoute } from "./dictationRoute.js";
 import type { SpeechCredential } from "./speechTokenRequest.js";
+import type { SpeechStreamProtocol } from "./speechStreamProtocols.js";
 import { isDictationConfigured, transcribeAudio, type TranscriptionResult } from "./speechToText.js";
 import {
   advanceVoiceCapture,
@@ -47,7 +48,7 @@ export interface LiveDictationSession {
 
 export interface VoiceControllerDeps {
   recorder: VoiceRecorder;
-  createLiveDictation?: (onText: (text: string) => void, onError: (message: string) => void) => LiveDictationSession;
+  createLiveDictation?: (onText: (text: string) => void, onError: (message: string) => void, protocol: SpeechStreamProtocol) => LiveDictationSession;
   /** Mints the short-lived token a whole-clip upload to Azure Speech carries. */
   requestToken?: () => Promise<SpeechCredential>;
   transcribe?: typeof transcribeAudio;
@@ -152,7 +153,7 @@ export class VoiceController {
 
   private readonly routeStarters: Readonly<Record<DictationRoute["kind"], (route: DictationRoute, config: PiWebSpeechToTextConfig) => Promise<void>>> = {
     live: async (route) => {
-      if (route.kind === "live") await this.startLive(route.socketUrl);
+      if (route.kind === "live") await this.startLive(route.protocol, route.socketUrl);
     },
     "whole-clip": async (route, config) => {
       if (route.kind === "whole-clip") await this.startListening(config, route.authorization);
@@ -174,7 +175,7 @@ export class VoiceController {
     live.stop();
   }
 
-  private async startLive(socketUrl: string): Promise<void> {
+  private async startLive(protocol: SpeechStreamProtocol, socketUrl: string): Promise<void> {
     const create = this.deps.createLiveDictation;
     if (create === undefined) {
       this.setState({ kind: "unavailable", reason: "This page cannot stream dictation." });
@@ -186,6 +187,7 @@ export class VoiceController {
     this.live = create(
       (text) => { (this.callbacks.onLiveTranscript ?? this.callbacks.onTranscript)(text); },
       (message) => { this.setState({ kind: "error", message }); },
+      protocol,
     );
     try {
       await this.live.start(socketUrl);

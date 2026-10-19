@@ -1,6 +1,6 @@
 import type { PiWebSpeechToTextConfig, WholeClipAuthorization } from "./voiceConfig.js";
 import { isDictationConfigured } from "./speechToText.js";
-import { resolveSpeechStreaming } from "./speechStreamProtocols.js";
+import { resolveSpeechStreaming, type SpeechStreamProtocol } from "./speechStreamProtocols.js";
 
 /**
  * How a spoken sentence reaches the composer.
@@ -15,7 +15,7 @@ import { resolveSpeechStreaming } from "./speechStreamProtocols.js";
  * - `unconfigured`: no endpoint, so no microphone is offered.
  */
 export type DictationRoute =
-  | { kind: "live"; socketUrl: string }
+  | { kind: "live"; protocol: SpeechStreamProtocol; socketUrl: string }
   | { kind: "whole-clip"; authorization: WholeClipAuthorization }
   | { kind: "refused"; reason: string }
   | { kind: "unconfigured" };
@@ -24,5 +24,5 @@ export function chooseDictationRoute(config: PiWebSpeechToTextConfig | undefined
   if (!isDictationConfigured(config)) return { kind: "unconfigured" };
   if (config.streaming === undefined) return { kind: "whole-clip", authorization: config.authorization ?? "none" };
   const plan = resolveSpeechStreaming(config.streaming, config.language);
-  return plan.kind === "socket" ? { kind: "live", socketUrl: plan.url } : { kind: "refused", reason: plan.reason };
+  return plan.kind === "socket" ? { kind: "live", protocol: plan.protocol, socketUrl: plan.url } : { kind: "refused", reason: plan.reason };
 }

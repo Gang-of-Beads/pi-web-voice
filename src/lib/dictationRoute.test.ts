@@ -16,7 +16,7 @@ describe("choosing how a spoken sentence becomes text", () => {
    * screen until they stopped talking.
    */
   it("streams when the deployment has a socket to stream to", () => {
-    expect(chooseDictationRoute(streamingConfig)).toEqual({ kind: "live", socketUrl: "wss://example.test/stream?language=zh-CN" });
+    expect(chooseDictationRoute(streamingConfig)).toEqual({ kind: "live", protocol: "azure-speech", socketUrl: "wss://example.test/stream?language=zh-CN" });
   });
 
   it("records and uploads only when no streaming is configured, with a token when the install names Azure Speech", () => {

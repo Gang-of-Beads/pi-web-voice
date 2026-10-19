@@ -32,3 +32,20 @@ export function parseSpeechCredential(value: unknown): SpeechCredential {
   if (typeof region !== "string" || region === "") throw new Error("The speech token response carried no region.");
   return { token, region };
 }
+
+/**
+ * A streaming socket's token from the operation its protocol names
+ * (speechSocketClients.ts `SPEECH_TOKEN_OPERATIONS`); only the token is used.
+ */
+export function socketTokenRequester(callOperation: CallOperation, operation: string): () => Promise<{ token: string }> {
+  return async () => {
+    const answer = await callOperation(operation);
+    if (typeof answer !== "object" || answer === null) throw new Error("The speech token response was not an object.");
+    const record: Record<string, unknown> = { ...answer };
+    const reason = record["reason"];
+    if (record["configured"] === false) throw new Error(typeof reason === "string" && reason !== "" ? reason : "Live transcription is not configured on this machine.");
+    const token = record["token"];
+    if (typeof token !== "string" || token === "") throw new Error("The speech token response carried no token.");
+    return { token };
+  };
+}

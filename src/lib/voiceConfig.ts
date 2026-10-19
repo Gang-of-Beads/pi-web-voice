@@ -15,15 +15,17 @@
  *
  * The socket connects from the page for latency, so it takes a short-lived
  * token minted by this plugin's server half rather than an API key, which must
- * never reach a browser. Only `azure-speech` streams in this version; the other
- * protocols are accepted so an install that names one is told why it does not
- * stream. A `tokenEndpoint` key is ignored: the token always comes from the
- * plugin's own `speech.token` operation.
+ * never reach a browser (`speech.token` for Azure Speech, `speech.streamToken`
+ * for OpenAI Realtime and Deepgram, whose key is
+ * `serverSettings.streaming.key`). `browser` is accepted so an install that
+ * names it is told why it does not stream. A `tokenEndpoint` key is ignored.
+ * `language` overrides the top-level `language` for the socket.
  */
 export interface PiWebSpeechStreamingConfig {
   protocol: "browser" | "openai-realtime" | "deepgram" | "azure-speech";
   url?: string;
   model?: string;
+  language?: string;
 }
 
 /**

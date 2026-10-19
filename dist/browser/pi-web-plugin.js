@@ -198,7 +198,7 @@ function decodeOpenAiRealtime(message) {
     const text = stringAt(message, "transcript");
     return text === void 0 ? void 0 : { kind: "final", text };
   }
-  if (type === "error") {
+  if (type === "error" || type === "conversation.item.input_audio_transcription.failed") {
     const error = message["error"];
     const detail = isRecord(error) ? stringAt(error, "message") : void 0;
     return { kind: "error", message: detail ?? "Transcription failed." };
@@ -223,24 +223,27 @@ function stringAt(record, key) {
 function isRecord(value) {
   return typeof value === "object" && value !== null;
 }
-var UNSTREAMED_PROTOCOL_REASON = {
-  browser: "This version streams only to Azure Speech.",
-  "openai-realtime": "This version streams only to Azure Speech.",
-  deepgram: "This version streams only to Azure Speech."
+var BROWSER_RECOGNISER_REASON = "The browser's own recogniser is not supported; set streaming.protocol to azure-speech, openai-realtime or deepgram.";
+function withQuery(url, entries) {
+  const query = entries.flatMap(([key, value]) => value === void 0 || value.trim() === "" ? [] : [`${key}=${encodeURIComponent(value.trim())}`]).join("&");
+  return query === "" ? url : `${url}${url.includes("?") ? "&" : "?"}${query}`;
+}
+var SOCKET_URLS = {
+  "azure-speech": (url, _config, language) => withQuery(url, [["language", language]]),
+  "openai-realtime": (url) => url,
+  deepgram: (url, config, language) => withQuery(url, [["model", config.model], ["language", language]])
 };
 function resolveSpeechStreaming(config, languageHint) {
   if (config === void 0) return { kind: "unavailable", reason: "Live transcription is not configured." };
-  if (config.protocol !== "azure-speech") return { kind: "unavailable", reason: UNSTREAMED_PROTOCOL_REASON[config.protocol] };
+  if (config.protocol === "browser") return { kind: "unavailable", reason: BROWSER_RECOGNISER_REASON };
   const url = config.url?.trim();
   if (url === void 0 || url === "") {
     return { kind: "unavailable", reason: "Streaming transcription needs a socket url." };
   }
-  const language = languageHint?.trim();
-  const handshakeUrl = language === void 0 || language === "" ? url : `${url}${url.includes("?") ? "&" : "?"}language=${encodeURIComponent(language)}`;
   return {
     kind: "socket",
     protocol: config.protocol,
-    url: handshakeUrl,
+    url: SOCKET_URLS[config.protocol](url, config, config.language ?? languageHint),
     deltaMode: SPEECH_DELTA_MODES[config.protocol]
   };
 }
@@ -268,9 +271,88 @@ function downsampleTo(samples, fromRate, toRate) {
 function pcm16Bytes(samples) {
   return new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
 }
+function encodePcm16Base64(samples) {
+  if (samples.length === 0) return "";
+  const bytes = new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+// src/lib/speechSocketClients.ts
+var NOTHING = { kind: "none" };
+function eventMessage(event) {
+  return event === void 0 ? NOTHING : { kind: "event", event };
+}
+function parseJson(data) {
+  if (typeof data !== "string") return void 0;
+  try {
+    return JSON.parse(data);
+  } catch {
+    return void 0;
+  }
+}
+function joinQuery(url, query) {
+  return query === "" ? url : `${url}${url.includes("?") ? "&" : "?"}${query}`;
+}
+var azureSpeech = {
+  sampleRate: 16e3,
+  // The Bearer scheme's space MUST be percent-encoded: URLSearchParams
+  // serialises a space as `+`, and Azure rejects that handshake with HTTP 400.
+  // The base url may already carry a query (the configured language).
+  handshake: (url, token, requestId) => ({
+    url: joinQuery(url, `Authorization=${encodeURIComponent(`Bearer ${token}`)}&${new URLSearchParams({ "X-ConnectionId": requestId }).toString()}`),
+    protocols: []
+  }),
+  greeting: (requestId) => encodeAzureTextFrame("speech.config", requestId, { context: { system: { name: "pi-web" } } }),
+  audio: (requestId, samples) => encodeAzureAudioFrame(requestId, pcm16Bytes(samples)),
+  // An empty chunk is how the protocol says the utterance is over.
+  farewell: (requestId) => encodeAzureAudioFrame(requestId, new Uint8Array(0)),
+  read: (data) => {
+    if (typeof data !== "string") return NOTHING;
+    const frame = decodeAzureFrame(data);
+    if (frame?.path === "turn.end") return { kind: "turn-ended" };
+    if (frame?.body === void 0) return NOTHING;
+    return eventMessage(decodeSpeechStreamEvent("azure-speech", { ...frame.body, Type: frame.path }));
+  }
+};
+var openAiRealtime = {
+  sampleRate: 24e3,
+  // The session (transcription model, language, server VAD) is fixed when the
+  // server half mints the client secret, so the socket only says what it is for.
+  handshake: (url, token) => ({
+    url: /[?&](intent|model|call_id)=/u.test(url) ? url : joinQuery(url, "intent=transcription"),
+    protocols: ["realtime", `openai-insecure-api-key.${token}`]
+  }),
+  greeting: () => void 0,
+  audio: (_requestId, samples) => JSON.stringify({ type: "input_audio_buffer.append", audio: encodePcm16Base64(samples) }),
+  farewell: () => void 0,
+  read: (data) => eventMessage(decodeSpeechStreamEvent("openai-realtime", parseJson(data)))
+};
+var deepgram = {
+  sampleRate: 16e3,
+  handshake: (url, token) => ({
+    url: joinQuery(url, "encoding=linear16&sample_rate=16000&channels=1&interim_results=true"),
+    protocols: ["bearer", token]
+  }),
+  greeting: () => void 0,
+  audio: (_requestId, samples) => new Uint8Array(pcm16Bytes(samples)),
+  farewell: () => JSON.stringify({ type: "CloseStream" }),
+  read: (data) => eventMessage(decodeSpeechStreamEvent("deepgram", parseJson(data)))
+};
+var SPEECH_SOCKET_CLIENTS = {
+  "azure-speech": azureSpeech,
+  "openai-realtime": openAiRealtime,
+  deepgram
+};
+var SPEECH_TOKEN_OPERATIONS = {
+  "azure-speech": "speech.token",
+  "openai-realtime": "speech.streamToken",
+  deepgram: "speech.streamToken"
+};
 
 // src/lib/liveDictation.ts
-var AZURE_SAMPLE_RATE = 16e3;
+var AZURE_SAMPLE_RATE = SPEECH_SOCKET_CLIENTS["azure-speech"].sampleRate;
 var LiveDictation = class _LiveDictation {
   constructor(deps, protocol = "azure-speech") {
     this.requestId = "";
@@ -278,6 +360,7 @@ var LiveDictation = class _LiveDictation {
     this.generation = 0;
     this.deps = deps;
     this.protocol = protocol;
+    this.client = SPEECH_SOCKET_CLIENTS[protocol];
     this.buffer = new SpeechTranscriptBuffer(SPEECH_DELTA_MODES[protocol]);
   }
   /**
@@ -290,6 +373,7 @@ var LiveDictation = class _LiveDictation {
     if (socket === void 0) return;
     socket.onmessage = null;
     socket.onerror = null;
+    socket.onclose = null;
     if (socket.readyState === WebSocket.CONNECTING) {
       socket.onopen = () => {
         socket.close();
@@ -312,10 +396,8 @@ var LiveDictation = class _LiveDictation {
     }
     if (generation !== this.generation) return;
     this.requestId = this.deps.newRequestId();
-    const params = new URLSearchParams({ "X-ConnectionId": this.requestId });
-    const separator = socketUrl.includes("?") ? "&" : "?";
-    const handshakeUrl = `${socketUrl}${separator}Authorization=${encodeURIComponent(`Bearer ${credential.token}`)}&${params.toString()}`;
-    const socket = this.deps.openSocket(handshakeUrl);
+    const handshake = this.client.handshake(socketUrl, credential.token, this.requestId);
+    const socket = this.deps.openSocket(handshake.url, handshake.protocols);
     this.socket = socket;
     socket.onmessage = (event) => {
       this.receive(event.data);
@@ -323,22 +405,26 @@ var LiveDictation = class _LiveDictation {
     socket.onerror = () => {
       this.deps.onError("The dictation connection failed.");
     };
+    socket.onclose = () => {
+      this.ended(socket);
+    };
     socket.onopen = () => {
-      socket.send(encodeAzureTextFrame("speech.config", this.requestId, {
-        context: { system: { name: "pi-web" } }
-      }));
+      const greeting = this.client.greeting(this.requestId);
+      if (greeting !== void 0) socket.send(greeting);
       void this.beginCapture(socket);
     };
   }
   stop() {
     this.generation += 1;
+    this.clearUtteranceTimer();
     this.stopCapture?.();
     this.stopCapture = void 0;
     const socket = this.socket;
     this.socket = void 0;
-    if (socket?.readyState === WebSocket.OPEN) {
+    const farewell = this.client.farewell(this.requestId);
+    if (socket?.readyState === WebSocket.OPEN && farewell !== void 0) {
       try {
-        socket.send(encodeAzureAudioFrame(this.requestId, new Uint8Array(0)));
+        socket.send(farewell);
       } catch {
       }
     }
@@ -350,8 +436,8 @@ var LiveDictation = class _LiveDictation {
     try {
       const stopCapture = await this.deps.captureAudio((samples, sampleRate) => {
         if (socket.readyState !== WebSocket.OPEN) return;
-        const resampled = downsampleTo(samples, sampleRate, AZURE_SAMPLE_RATE);
-        socket.send(encodeAzureAudioFrame(this.requestId, pcm16Bytes(floatToPcm16(resampled))));
+        const resampled = downsampleTo(samples, sampleRate, this.client.sampleRate);
+        socket.send(this.client.audio(this.requestId, floatToPcm16(resampled)));
       });
       if (this.socket === socket) this.stopCapture = stopCapture;
       else stopCapture();
@@ -361,17 +447,46 @@ var LiveDictation = class _LiveDictation {
     }
   }
   receive(data) {
-    if (typeof data !== "string") return;
-    const frame = decodeAzureFrame(data);
-    if (frame?.body === void 0) return;
-    const event = decodeSpeechStreamEvent(this.protocol, { ...frame.body, Type: frame.path });
-    if (event === void 0) return;
+    const message = this.client.read(data);
+    if (message.kind === "turn-ended") {
+      const socket = this.socket;
+      if (socket !== void 0) this.ended(socket);
+      return;
+    }
+    if (message.kind === "none") return;
+    const { event } = message;
     if (event.kind === "error") {
       this.deps.onError(event.message);
       return;
     }
     this.buffer.apply(event);
     this.deps.onText(this.buffer.text());
+    const utterances = this.deps.utterances;
+    if (utterances === void 0) return;
+    this.clearUtteranceTimer();
+    if (event.kind === "final") this.utteranceTimer = setTimeout(() => {
+      this.endUtterance();
+    }, utterances.endSilenceMs);
+  }
+  /** A settled phrase was followed by silence: hand over what was settled and start the next utterance empty. */
+  endUtterance() {
+    this.utteranceTimer = void 0;
+    const text = this.buffer.settledText().trim();
+    this.buffer = new SpeechTranscriptBuffer(SPEECH_DELTA_MODES[this.protocol]);
+    this.deps.onText("");
+    if (text !== "") this.deps.utterances?.onUtterance(text);
+  }
+  clearUtteranceTimer() {
+    if (this.utteranceTimer !== void 0) clearTimeout(this.utteranceTimer);
+    this.utteranceTimer = void 0;
+  }
+  /** The service closed the socket (or ended its turn) while this dictation still had it. */
+  ended(socket) {
+    if (this.socket !== socket) return;
+    if (this.utteranceTimer !== void 0) this.endUtterance();
+    if (this.socket !== socket) return;
+    this.stop();
+    this.deps.onEnded?.();
   }
 };
 function messageOf(error) {
@@ -429,6 +544,18 @@ function parseSpeechCredential(value) {
   if (typeof token !== "string" || token === "") throw new Error("The speech token response carried no token.");
   if (typeof region !== "string" || region === "") throw new Error("The speech token response carried no region.");
   return { token, region };
+}
+function socketTokenRequester(callOperation, operation) {
+  return async () => {
+    const answer = await callOperation(operation);
+    if (typeof answer !== "object" || answer === null) throw new Error("The speech token response was not an object.");
+    const record = { ...answer };
+    const reason = record["reason"];
+    if (record["configured"] === false) throw new Error(typeof reason === "string" && reason !== "" ? reason : "Live transcription is not configured on this machine.");
+    const token = record["token"];
+    if (typeof token !== "string" || token === "") throw new Error("The speech token response carried no token.");
+    return { token };
+  };
 }
 
 // src/lib/speechToText.ts
@@ -496,7 +623,7 @@ function chooseDictationRoute(config) {
   if (!isDictationConfigured(config)) return { kind: "unconfigured" };
   if (config.streaming === void 0) return { kind: "whole-clip", authorization: config.authorization ?? "none" };
   const plan = resolveSpeechStreaming(config.streaming, config.language);
-  return plan.kind === "socket" ? { kind: "live", socketUrl: plan.url } : { kind: "refused", reason: plan.reason };
+  return plan.kind === "socket" ? { kind: "live", protocol: plan.protocol, socketUrl: plan.url } : { kind: "refused", reason: plan.reason };
 }
 
 // src/lib/voiceCapture.ts
@@ -577,7 +704,7 @@ var VoiceController = class {
     this.captureAttempt = 0;
     this.routeStarters = {
       live: async (route) => {
-        if (route.kind === "live") await this.startLive(route.socketUrl);
+        if (route.kind === "live") await this.startLive(route.protocol, route.socketUrl);
       },
       "whole-clip": async (route, config) => {
         if (route.kind === "whole-clip") await this.startListening(config, route.authorization);
@@ -655,7 +782,7 @@ var VoiceController = class {
     this.live = void 0;
     live.stop();
   }
-  async startLive(socketUrl) {
+  async startLive(protocol, socketUrl) {
     const create = this.deps.createLiveDictation;
     if (create === void 0) {
       this.setState({ kind: "unavailable", reason: "This page cannot stream dictation." });
@@ -669,7 +796,8 @@ var VoiceController = class {
       },
       (message) => {
         this.setState({ kind: "error", message });
-      }
+      },
+      protocol
     );
     try {
       await this.live.start(socketUrl);
@@ -797,26 +925,26 @@ function parseVoiceSettings(settings) {
   const model = settings["model"];
   const language = settings["language"];
   const streaming = parseStreaming(settings["streaming"]);
-  const azureSpeech = settings["azureSpeech"];
+  const azureSpeech2 = settings["azureSpeech"];
   return {
     endpoint,
     ...typeof model === "string" ? { model } : {},
     ...typeof language === "string" ? { language } : {},
     ...streaming === void 0 ? {} : { streaming },
-    ...typeof azureSpeech === "object" && azureSpeech !== null ? { authorization: "speech-token" } : {}
+    ...typeof azureSpeech2 === "object" && azureSpeech2 !== null ? { authorization: "speech-token" } : {}
   };
 }
 var DEFAULT_SPEECH_VOICE = "zh-CN-XiaoxiaoNeural";
 var DEFAULT_SPEECH_MAX_CHARS = 700;
 var VOICE_NAME = /^[A-Za-z]{2,3}-[A-Za-z0-9]+-[A-Za-z0-9:-]+$/u;
 function parseReadAloudSettings(settings) {
-  const azureSpeech = settings?.["azureSpeech"];
+  const azureSpeech2 = settings?.["azureSpeech"];
   const speech = settings?.["speech"];
   const record = typeof speech === "object" && speech !== null ? { ...speech } : {};
   const voice = record["voice"];
   const maxChars = record["maxChars"];
   return {
-    engine: typeof azureSpeech === "object" && azureSpeech !== null ? "azure" : "browser",
+    engine: typeof azureSpeech2 === "object" && azureSpeech2 !== null ? "azure" : "browser",
     voice: typeof voice === "string" && VOICE_NAME.test(voice) ? voice : DEFAULT_SPEECH_VOICE,
     maxChars: typeof maxChars === "number" && Number.isInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULT_SPEECH_MAX_CHARS
   };
@@ -828,10 +956,12 @@ function parseStreaming(value) {
   if (typeof protocol !== "string" || !isProtocol(protocol)) return void 0;
   const url = record["url"];
   const model = record["model"];
+  const language = record["language"];
   return {
     protocol,
     ...typeof url === "string" ? { url } : {},
-    ...typeof model === "string" ? { model } : {}
+    ...typeof model === "string" ? { model } : {},
+    ...typeof language === "string" ? { language } : {}
   };
 }
 function isProtocol(value) {
@@ -2479,19 +2609,20 @@ var plugin = {
       config = parseVoiceSettings(event.settings);
       readAloudSettings = parseReadAloudSettings(event.settings);
     });
-    const requestToken = speechTokenRequester(context.callOperation ?? (() => Promise.reject(new Error("This host does not offer plugin requests."))));
+    const callOperation = context.callOperation ?? (() => Promise.reject(new Error("This host does not offer plugin requests.")));
+    const requestToken = speechTokenRequester(callOperation);
     function createController(callbacks) {
       return new VoiceController({
         recorder: createBrowserVoiceRecorder(),
         requestToken,
-        createLiveDictation: (onText, onError) => new LiveDictation({
-          requestToken,
-          openSocket: (url) => new WebSocket(url),
+        createLiveDictation: (onText, onError, protocol) => new LiveDictation({
+          requestToken: socketTokenRequester(callOperation, SPEECH_TOKEN_OPERATIONS[protocol]),
+          openSocket: (url, protocols2) => new WebSocket(url, [...protocols2]),
           captureAudio: captureMicrophoneSamples,
           onText,
           onError,
           newRequestId: () => crypto.randomUUID().replaceAll("-", "")
-        })
+        }, protocol)
       }, callbacks);
     }
     const readAloud = createReadAloud(context, {

@@ -91,17 +91,20 @@ export function parseConversationSettings(settings: PluginSettings | undefined):
   return { kind: "valid", configured: true, model, reasoning: allowed };
 }
 
-function parseStreaming(value: unknown): PiWebSpeechStreamingConfig | undefined {
+/** `settings.streaming`, read by both halves; a block without a known protocol is no block. */
+export function parseStreaming(value: unknown): PiWebSpeechStreamingConfig | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const record: Record<string, unknown> = { ...value };
   const protocol = record["protocol"];
   if (typeof protocol !== "string" || !isProtocol(protocol)) return undefined;
   const url = record["url"];
   const model = record["model"];
+  const language = record["language"];
   return {
     protocol,
     ...(typeof url === "string" ? { url } : {}),
     ...(typeof model === "string" ? { model } : {}),
+    ...(typeof language === "string" ? { language } : {}),
   };
 }
 

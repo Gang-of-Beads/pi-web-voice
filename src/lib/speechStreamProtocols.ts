@@ -57,7 +57,7 @@ function decodeOpenAiRealtime(message: Record<string, unknown>): SpeechStreamEve
     const text = stringAt(message, "transcript");
     return text === undefined ? undefined : { kind: "final", text };
   }
-  if (type === "error") {
+  if (type === "error" || type === "conversation.item.input_audio_transcription.failed") {
     const error = message["error"];
     const detail = isRecord(error) ? stringAt(error, "message") : undefined;
     return { kind: "error", message: detail ?? "Transcription failed." };
@@ -94,23 +94,37 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * A configured socket protocol that cannot stream reports why rather than
  * falling back to something else: dictating into a different service than the
  * one an install chose is worse than not dictating at all. The socket always
- * authenticates with the token this plugin's server half mints, so no token
+ * authenticates with a token this plugin's server half mints, so no token
  * endpoint is configured.
  */
 export type SpeechStreamingPlan =
   | {
       kind: "socket";
-      protocol: "azure-speech";
+      protocol: SpeechStreamProtocol;
       url: string;
       deltaMode: SpeechDeltaMode;
     }
   | { kind: "unavailable"; reason: string };
 
-/** Why a protocol this version has no socket client for is refused. */
-const UNSTREAMED_PROTOCOL_REASON: Readonly<Record<Exclude<PiWebSpeechStreamingConfig["protocol"], "azure-speech">, string>> = {
-  browser: "This version streams only to Azure Speech.",
-  "openai-realtime": "This version streams only to Azure Speech.",
-  deepgram: "This version streams only to Azure Speech.",
+const BROWSER_RECOGNISER_REASON = "The browser's own recogniser is not supported; set streaming.protocol to azure-speech, openai-realtime or deepgram.";
+
+function withQuery(url: string, entries: readonly (readonly [string, string | undefined])[]): string {
+  const query = entries.flatMap(([key, value]) => (value === undefined || value.trim() === "" ? [] : [`${key}=${encodeURIComponent(value.trim())}`])).join("&");
+  return query === "" ? url : `${url}${url.includes("?") ? "&" : "?"}${query}`;
+}
+
+/**
+ * What each protocol's socket url carries from config. Azure's live endpoint
+ * rejects the handshake with "Invalid CID or language" (HTTP 400) when the
+ * language is absent, so it rides along - the same value the whole-clip route
+ * posts. Deepgram takes its model and language as query parameters. An OpenAI
+ * Realtime session gets its model and language from the client secret the
+ * server half mints, so its url is used as configured.
+ */
+const SOCKET_URLS: Readonly<Record<SpeechStreamProtocol, (url: string, config: PiWebSpeechStreamingConfig, language: string | undefined) => string>> = {
+  "azure-speech": (url, _config, language) => withQuery(url, [["language", language]]),
+  "openai-realtime": (url) => url,
+  deepgram: (url, config, language) => withQuery(url, [["model", config.model], ["language", language]]),
 };
 
 export function resolveSpeechStreaming(
@@ -118,22 +132,15 @@ export function resolveSpeechStreaming(
   languageHint?: string,
 ): SpeechStreamingPlan {
   if (config === undefined) return { kind: "unavailable", reason: "Live transcription is not configured." };
-  if (config.protocol !== "azure-speech") return { kind: "unavailable", reason: UNSTREAMED_PROTOCOL_REASON[config.protocol] };
+  if (config.protocol === "browser") return { kind: "unavailable", reason: BROWSER_RECOGNISER_REASON };
   const url = config.url?.trim();
   if (url === undefined || url === "") {
     return { kind: "unavailable", reason: "Streaming transcription needs a socket url." };
   }
-  // Azure's live endpoint rejects the handshake with "Invalid CID or
-  // language" (HTTP 400) when the configured language is absent, so it rides
-  // along here — the same value the whole-clip route posts.
-  const language = languageHint?.trim();
-  const handshakeUrl = language === undefined || language === ""
-    ? url
-    : `${url}${url.includes("?") ? "&" : "?"}language=${encodeURIComponent(language)}`;
   return {
     kind: "socket",
     protocol: config.protocol,
-    url: handshakeUrl,
+    url: SOCKET_URLS[config.protocol](url, config, config.language ?? languageHint),
     deltaMode: SPEECH_DELTA_MODES[config.protocol],
   };
 }

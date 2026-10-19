@@ -2,11 +2,11 @@
 
 A [PI WEB](https://github.com/Gang-of-Beads/pi-web) plugin for voice: a **Dictate** button in the composer turns what you say into prompt text, and a **Voice** button reads the agent's replies aloud or talks them over with you.
 
-- Live dictation streams to Azure Speech, and words appear in the draft while you speak.
+- Live dictation streams to Azure Speech, an OpenAI Realtime compatible service or Deepgram, and words appear in the draft while you speak.
 - Without streaming, the clip is recorded and sent to a speech-to-text endpoint when you stop, such as Azure Speech or a Whisper-compatible service.
 - Replies are read with an Azure neural voice, or with the browser's own voice when Azure Speech is not configured.
 - In conversation mode a small model you grant to Voice reports each reply in a few spoken sentences, and what you agree on becomes the draft you send.
-- The Azure Speech key stays on the machine; the page only gets a token that expires.
+- Service keys stay on the machine; the page only gets a token that expires.
 
 ## Requirements
 
@@ -58,14 +58,30 @@ Then restart the session daemon and reload the tab; a changed `settings` or `ser
 | `settings.endpoint` | Required. Where a recorded clip is uploaded when you stop. |
 | `settings.language` | Sent with the clip, and with the live connection to Azure Speech, which refuses the connection without it. |
 | `settings.model` | Sent with the clip, for services that choose a model per request. |
-| `settings.streaming` | Makes dictation live. `protocol` must be `azure-speech` and `url` its socket address. Without this block, dictation records a clip. |
+| `settings.streaming` | Makes dictation live: `protocol` (`azure-speech`, `openai-realtime` or `deepgram`) and `url`, the socket address. Without this block, dictation records a clip. See [Live transcription services](#live-transcription-services). |
+| `settings.streaming.model` | The transcription model: required for `openai-realtime` (such as `gpt-4o-transcribe`), optional for `deepgram` (such as `nova-3`). |
+| `settings.streaming.language` | The language for the live connection, instead of `settings.language`; for `openai-realtime` an ISO-639-1 code such as `zh`. |
+| `serverSettings.streaming.key` | The `openai-realtime` or `deepgram` key. |
 | `settings.azureSpeech.region` | The resource's region. Required for Azure Speech. |
 | `settings.azureSpeech.resource` | The resource's custom subdomain; tokens are requested from it, or from the region's endpoint when it is absent. |
 | `serverSettings.azureSpeech.key` | The subscription key. |
 
-- **Live protocols.** Only `azure-speech` streams in this version. A `streaming` block that names `browser`, `openai-realtime` or `deepgram`, or has no `url`, shows the reason in the composer instead of recording a clip. `streaming.tokenEndpoint` is ignored.
+- **Live protocols.** A `streaming` block that names `browser`, or has no `url`, shows the reason in the composer instead of recording a clip. `streaming.tokenEndpoint` is ignored.
 - **Other services.** An `endpoint` with no `azureSpeech` block, such as a Whisper-compatible service on the same host, receives the clip as a form upload (`file`, plus `model` and `language` when set), without a credential.
 - **Sessions.** A dictation and its status line belong to the session you started it in. Switching to another session or machine stops the dictation and releases the microphone, and text that arrives afterwards goes into the draft of the session it was started in. A new session finishing its start while you dictate is not a switch: the dictation goes on in it.
+
+### Live transcription services
+
+The page connects to the socket itself, with a short-lived token the server part mints from the key in `serverSettings`; the key never reaches a browser.
+
+| `protocol` | `url` | How the token is minted |
+|---|---|---|
+| `azure-speech` | `wss://<region>.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1` | Azure's ten-minute token, from `serverSettings.azureSpeech.key` (above). |
+| `openai-realtime` | `wss://api.openai.com/v1/realtime`, or a compatible service's socket | `POST <url as https>/client_secrets` with `Authorization: Bearer <key>`, creating a transcription session with `streaming.model`, `streaming.language` and server voice detection; the answer's `value` is the token. |
+| `deepgram` | `wss://api.deepgram.com/v1/listen` (or a regional host) | `POST https://<host>/v1/auth/grant` with `Authorization: Token <key>`; the answer's `access_token` is the token. |
+
+- **OpenAI Realtime compatible.** The page sends 24 kHz PCM16 audio as `input_audio_buffer.append` and reads `conversation.item.input_audio_transcription.delta` / `.completed`, with the token in the `openai-insecure-api-key.<token>` socket subprotocol and `intent=transcription` added to the url unless it names an `intent` or `model`. A self-hosted service must answer the `client_secrets` request with `{ "value": "<token>" }` and accept that token on its socket. Azure OpenAI's sockets take credentials only in headers, which a browser cannot set, so Azure OpenAI is not expected to work directly.
+- **Deepgram.** The page sends 16 kHz `linear16` audio with interim results on (`streaming.model` and `streaming.language` ride in the url) and passes the token as the `bearer` socket subprotocol. These Deepgram details were written from its published documentation without a live check; the plugin's card and the composer say what failed if the service disagrees.
 
 ## Read replies aloud
 
@@ -164,6 +180,7 @@ The plugin's card in **Settings → PI WEB Plugins** says where the key comes fr
 | Degraded, key readable by browsers | The key, or a copy of it, is in `settings.azureSpeech.key`. Move it as above. |
 | Degraded, no key | A region is set but `serverSettings.azureSpeech.key` is not. |
 | Degraded, older PI WEB | The host does not pass private settings to plugins. Upgrade PI WEB. |
+| Degraded, live transcription | The `streaming` block names `browser`, or an `openai-realtime` / `deepgram` block misses its `url`, `model` (OpenAI) or `serverSettings.streaming.key`; the card names what is missing. |
 | Degraded, conversation | `settings.conversation` is malformed, or it is set and no model is granted to Voice (`models`). |
 
 When no token can be had, the composer says why and sends nothing.
@@ -173,7 +190,7 @@ When no token can be had, the composer says why and sends nothing.
 Voice sends your audio only to the services you configure, and only while you dictate. Reading aloud sends the reply's text, not audio.
 
 - **Microphone.** Pressing **Dictate** opens the microphone, after the browser's permission prompt; it is released when the dictation stops.
-- **Live dictation** connects from the page straight to `settings.streaming.url`.
+- **Live dictation** connects from the page straight to `settings.streaming.url`. For `openai-realtime` and `deepgram`, the server part asks that service for a short-lived token with `serverSettings.streaming.key` through the plugin's `speech.streamToken` operation.
 - **Recorded clips** are uploaded from the page to `settings.endpoint`, with `Authorization: Bearer <token>` when an `azureSpeech` block is set.
 - **Reading aloud** sends the words being read from the page to `https://<region>.tts.speech.microsoft.com` with the same token, and only while it reads. The page asks the server part for the last reply's words through the plugin's `reply.latest` operation. With the browser's own voice, the words stay on the device (some systems' voices are online services of their own).
 - **Conversation mode** sends what you say to the speech-to-text service, as dictation does. The server part sends the session's last instruction, final reply, the conversation since that reply and the draft to the model granted to Voice, through PI WEB's own model logins on that machine; the page never sees a key. The conversation itself stays in the page.

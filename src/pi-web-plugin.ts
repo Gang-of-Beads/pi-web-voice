@@ -2,7 +2,8 @@ import type { ComposerRuntimeContext, PiWebPlugin, PluginSettings } from "@gang-
 import { createBrowserVoiceRecorder } from "./lib/browserVoiceRecorder.js";
 import { LiveDictation } from "./lib/liveDictation.js";
 import { captureMicrophoneSamples } from "./lib/microphoneSamples.js";
-import { speechTokenRequester } from "./lib/speechTokenRequest.js";
+import { socketTokenRequester, speechTokenRequester } from "./lib/speechTokenRequest.js";
+import { SPEECH_TOKEN_OPERATIONS } from "./lib/speechSocketClients.js";
 import { VoiceController, type VoiceControllerCallbacks } from "./lib/voiceController.js";
 import { draftWithDictation } from "./lib/dictationDraft.js";
 import { isVoiceCaptureActive, type VoiceCaptureState } from "./lib/voiceCapture.js";
@@ -58,20 +59,21 @@ const plugin: PiWebPlugin = {
       config = parseVoiceSettings(event.settings);
       readAloudSettings = parseReadAloudSettings(event.settings);
     });
-    const requestToken = speechTokenRequester(context.callOperation ?? (() => Promise.reject(new Error("This host does not offer plugin requests."))));
+    const callOperation = context.callOperation ?? (() => Promise.reject(new Error("This host does not offer plugin requests.")));
+    const requestToken = speechTokenRequester(callOperation);
 
     function createController(callbacks: VoiceControllerCallbacks): VoiceController {
       return new VoiceController({
         recorder: createBrowserVoiceRecorder(),
         requestToken,
-        createLiveDictation: (onText, onError) => new LiveDictation({
-          requestToken,
-          openSocket: (url) => new WebSocket(url),
+        createLiveDictation: (onText, onError, protocol) => new LiveDictation({
+          requestToken: socketTokenRequester(callOperation, SPEECH_TOKEN_OPERATIONS[protocol]),
+          openSocket: (url, protocols) => new WebSocket(url, [...protocols]),
           captureAudio: captureMicrophoneSamples,
           onText,
           onError,
           newRequestId: () => crypto.randomUUID().replaceAll("-", ""),
-        }),
+        }, protocol),
       }, callbacks);
     }
 
