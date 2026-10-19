@@ -113,7 +113,7 @@ interface StepPayload {
 }
 
 const CONVERSATION_SOURCE: ReadingSource = { kind: "conversation" };
-const MAX_STATUS_WORDS = 60;
+const MAX_STATUS_CHARS = 60;
 
 /** Lines Voice says itself, without the model. */
 const SPOKEN: Readonly<Record<SpeechLanguage, {
@@ -295,7 +295,7 @@ function composerScope(composer: Pick<ComposerRuntimeContext, "machineId" | "ses
 }
 
 function excerpt(text: string): string {
-  return text.length > MAX_STATUS_WORDS ? `${text.slice(0, MAX_STATUS_WORDS)}…` : text;
+  return text.length > MAX_STATUS_CHARS ? `${text.slice(0, MAX_STATUS_CHARS)}…` : text;
 }
 
 function pageVisible(): boolean {

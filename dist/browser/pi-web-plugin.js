@@ -1121,7 +1121,7 @@ async function speakPieces(pieces, synthesize, signal) {
   }
 }
 var READING_LINE = { text: "Reading the reply\u2026 tap Voice to stop", severity: "info" };
-var PAUSED_LINE = { text: "Paused: the app went to the background", severity: "info" };
+var BACKGROUND_STOPPED_LINE = { text: "Stopped: the app went to the background", severity: "info" };
 var BLOCKED_LINE = { text: "Tap Voice to allow speech on this device", severity: "problem" };
 var NO_WORDS_LINE = { text: "This reply has no words to read", severity: "info" };
 var STOPPED_LINE = { text: "Speech stopped", severity: "problem" };
@@ -1139,7 +1139,7 @@ var ReadAloudPlayer = class {
         if (payload.request !== void 0) this.start(payload.request);
       },
       "pause-reported": () => {
-        this.endWith(PAUSED_LINE);
+        this.endWith(BACKGROUND_STOPPED_LINE);
       },
       "stop-and-report": (payload) => {
         this.endWith(payload.line ?? STOPPED_LINE);
@@ -1275,7 +1275,7 @@ function dictationStatus(state) {
 
 // src/conversation.ts
 var CONVERSATION_SOURCE = { kind: "conversation" };
-var MAX_STATUS_WORDS = 60;
+var MAX_STATUS_CHARS = 60;
 var SPOKEN = {
   zh: {
     runEnded: { stopped: "\u8FD9\u6B21\u8FD0\u884C\u88AB\u505C\u6B62\u4E86\u3002", interrupted: "\u8FD9\u6B21\u8FD0\u884C\u88AB\u6253\u65AD\u4E86\u3002", unknown: "\u4E0D\u77E5\u9053\u8FD9\u6B21\u8FD0\u884C\u662F\u600E\u4E48\u7ED3\u675F\u7684\u3002" },
@@ -1407,7 +1407,7 @@ function composerScope(composer) {
   return machineId === void 0 || sessionId === void 0 ? void 0 : { machineId, sessionId };
 }
 function excerpt(text) {
-  return text.length > MAX_STATUS_WORDS ? `${text.slice(0, MAX_STATUS_WORDS)}\u2026` : text;
+  return text.length > MAX_STATUS_CHARS ? `${text.slice(0, MAX_STATUS_CHARS)}\u2026` : text;
 }
 function pageVisible() {
   return typeof document === "undefined" || document.visibilityState === "visible";

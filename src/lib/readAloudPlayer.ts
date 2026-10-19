@@ -95,7 +95,7 @@ export interface ReadAloudPlayerDeps {
 }
 
 const READING_LINE: ComposerStatusLine = { text: "Reading the reply… tap Voice to stop", severity: "info" };
-const PAUSED_LINE: ComposerStatusLine = { text: "Paused: the app went to the background", severity: "info" };
+const BACKGROUND_STOPPED_LINE: ComposerStatusLine = { text: "Stopped: the app went to the background", severity: "info" };
 const BLOCKED_LINE: ComposerStatusLine = { text: "Tap Voice to allow speech on this device", severity: "problem" };
 const NO_WORDS_LINE: ComposerStatusLine = { text: "This reply has no words to read", severity: "info" };
 const STOPPED_LINE: ComposerStatusLine = { text: "Speech stopped", severity: "problem" };
@@ -181,7 +181,7 @@ export class ReadAloudPlayer {
       this.stop();
       if (payload.request !== undefined) this.start(payload.request);
     },
-    "pause-reported": () => { this.endWith(PAUSED_LINE); },
+    "pause-reported": () => { this.endWith(BACKGROUND_STOPPED_LINE); },
     "stop-and-report": (payload) => { this.endWith(payload.line ?? STOPPED_LINE); },
     ignore: () => undefined,
   };
