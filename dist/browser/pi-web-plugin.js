@@ -795,6 +795,21 @@ function parseVoiceSettings(settings) {
     ...typeof azureSpeech === "object" && azureSpeech !== null ? { authorization: "speech-token" } : {}
   };
 }
+var DEFAULT_SPEECH_VOICE = "zh-CN-XiaoxiaoNeural";
+var DEFAULT_SPEECH_MAX_CHARS = 700;
+var VOICE_NAME = /^[A-Za-z]{2,3}-[A-Za-z0-9]+-[A-Za-z0-9:-]+$/u;
+function parseReadAloudSettings(settings) {
+  const azureSpeech = settings?.["azureSpeech"];
+  const speech = settings?.["speech"];
+  const record = typeof speech === "object" && speech !== null ? { ...speech } : {};
+  const voice = record["voice"];
+  const maxChars = record["maxChars"];
+  return {
+    engine: typeof azureSpeech === "object" && azureSpeech !== null ? "azure" : "browser",
+    voice: typeof voice === "string" && VOICE_NAME.test(voice) ? voice : DEFAULT_SPEECH_VOICE,
+    maxChars: typeof maxChars === "number" && Number.isInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULT_SPEECH_MAX_CHARS
+  };
+}
 function parseStreaming(value) {
   if (typeof value !== "object" || value === null) return void 0;
   const record = { ...value };
@@ -810,6 +825,655 @@ function parseStreaming(value) {
 }
 function isProtocol(value) {
   return protocols.some((candidate) => candidate === value);
+}
+
+// src/lib/playbackStep.ts
+function playbackStep(event, presence) {
+  if (event.kind === "newer-reply") return "replace-queue";
+  if (presence === "idle") return "ignore";
+  const reading = presence === "reading";
+  switch (event.kind) {
+    case "run-started":
+    case "session-left":
+      return event.playingSession ? "stop-and-clear" : "ignore";
+    case "run-stopped":
+      return reading && event.playingSession ? "stop-and-clear" : "ignore";
+    case "voice-tapped":
+      return "stop-and-clear";
+    case "mic-opened":
+      return reading ? "stop-and-clear" : "ignore";
+    case "page-hidden":
+      return reading ? "pause-reported" : "ignore";
+    case "chunk-failed":
+      return reading ? "stop-and-report" : "ignore";
+  }
+}
+function runEndReading(situation) {
+  if (!situation.readReplies || !situation.pageVisible || situation.askedBy === "another-device") return "silent";
+  switch (situation.outcome) {
+    case "completed":
+      return "read-reply";
+    case "failed":
+      return "say-failed";
+    case "stopped":
+    case "interrupted":
+      return "silent";
+    default:
+      return "report-unknown";
+  }
+}
+
+// src/lib/speakableText.ts
+var WORDS = {
+  zh: {
+    codeBlock: "\u4EE3\u7801\u5757\uFF0C\u7565\u3002",
+    table: (rows) => `\u4E00\u4E2A${String(rows)}\u884C\u7684\u8868\u683C\u3002`,
+    link: "\u4E00\u4E2A\u94FE\u63A5",
+    longCode: "\u4EE3\u7801",
+    sentenceEnd: "\u3002",
+    rest: "\u5176\u4F59\u5185\u5BB9\u89C1\u5C4F\u5E55\u3002",
+    runFailed: "\u8FD9\u6B21\u8FD0\u884C\u5931\u8D25\u4E86\u3002"
+  },
+  en: {
+    codeBlock: "Code block omitted.",
+    table: (rows) => `A table with ${String(rows)} ${rows === 1 ? "row" : "rows"}.`,
+    link: "a link",
+    longCode: "code",
+    sentenceEnd: ".",
+    rest: "The rest is on screen.",
+    runFailed: "The run failed."
+  }
+};
+function runFailedSentence(lang) {
+  return WORDS[lang].runFailed;
+}
+var CJK = /[\u3400-\u9fff\uf900-\ufaff]/gu;
+var LATIN_LETTER = /[A-Za-z]/gu;
+function speechLanguage(text) {
+  const cjk = text.match(CJK)?.length ?? 0;
+  const latin = text.match(LATIN_LETTER)?.length ?? 0;
+  const letters = cjk + latin;
+  return letters > 0 && cjk / letters >= 0.3 ? "zh" : "en";
+}
+var FENCE = /^\s{0,3}(`{3,}|~{3,})/u;
+var TABLE_ROW = /^\s*\|.*\|\s*$/u;
+var TABLE_SEPARATOR = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/u;
+var RULE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/u;
+var BLOCK_MARKER = /^\s*(?:>\s*)*(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+)?|\d{1,3}[.)]\s+)?/u;
+var ENDS_SENTENCE = /[。！？；：.!?;:，,]$/u;
+function speakableText(markdown, lang) {
+  const words = WORDS[lang];
+  const lines = markdown.replace(/\r\n?/gu, "\n").split("\n");
+  const spoken = [];
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index] ?? "";
+    const fence = FENCE.exec(line);
+    if (fence !== null) {
+      const marker = fence[1] ?? "```";
+      index += 1;
+      while (index < lines.length && !(lines[index] ?? "").trimStart().startsWith(marker)) index += 1;
+      index += 1;
+      spoken.push(words.codeBlock);
+      continue;
+    }
+    if (TABLE_ROW.test(line) && TABLE_SEPARATOR.test(lines[index + 1] ?? "")) {
+      index += 2;
+      let rows = 0;
+      while (index < lines.length && TABLE_ROW.test(lines[index] ?? "")) {
+        rows += 1;
+        index += 1;
+      }
+      spoken.push(words.table(rows));
+      continue;
+    }
+    index += 1;
+    if (RULE.test(line)) continue;
+    const marked = BLOCK_MARKER.exec(line)?.[0] ?? "";
+    const text = speakableInline(line.slice(marked.length), words).trim();
+    if (text === "") continue;
+    spoken.push(marked.trim() !== "" && !ENDS_SENTENCE.test(text) ? `${text}${words.sentenceEnd}` : text);
+  }
+  return spoken.join("\n");
+}
+function speakableInline(line, words) {
+  return line.replace(/!?\[([^\]]*)\]\([^)]*\)/gu, "$1").replace(/`+([^`]+)`+/gu, (_match, code) => code.trim().length > 40 ? words.longCode : code.trim()).replace(/\bhttps?:\/\/[^\s<>)\]]+/gu, words.link).replace(/<\/?[A-Za-z][^>]*>/gu, "").replace(/(\*\*|__|~~)(.+?)\1/gu, "$2").replace(/(^|[^\w*])\*(?!\s)([^*]+?)\*(?!\w)/gu, "$1$2").replace(/(^|[^\w])_(?!\s)([^_]+?)_(?!\w)/gu, "$1$2").replace(/\s+/gu, " ");
+}
+var SENTENCE = /(?:[^。！？；\n.!?;]|[.!?;](?!\s|$))*(?:[。！？；]+|[.!?;]+(?=\s|$)|\n|$)/gu;
+function sentences(text) {
+  return (text.match(SENTENCE) ?? []).map((sentence) => sentence.trim()).filter((sentence) => sentence !== "");
+}
+function cutForSpeech(text, maxChars, lang) {
+  if (text.length <= maxChars) return text;
+  let kept = "";
+  for (const sentence of sentences(text)) {
+    const next = kept === "" ? sentence : `${kept}
+${sentence}`;
+    if (next.length > maxChars) break;
+    kept = next;
+  }
+  return `${kept === "" ? text.slice(0, maxChars) : kept}
+${WORDS[lang].rest}`;
+}
+var CHUNK_MIN = 60;
+var CHUNK_MAX = 200;
+function speechChunks(text) {
+  const chunks = [];
+  let current = "";
+  for (const piece of sentences(text).flatMap(splitLongSentence)) {
+    if (current === "") current = piece;
+    else if (current.length < CHUNK_MIN && current.length + 1 + piece.length <= CHUNK_MAX) current = `${current} ${piece}`;
+    else {
+      chunks.push(current);
+      current = piece;
+    }
+  }
+  if (current !== "") chunks.push(current);
+  return chunks;
+}
+function splitLongSentence(sentence) {
+  const pieces = [];
+  let rest = sentence;
+  while (rest.length > CHUNK_MAX) {
+    const window2 = rest.slice(0, CHUNK_MAX);
+    const breakAt = Math.max(...[...window2.matchAll(/[，,、：:]|\s/gu)].map((match) => match.index + 1), 0);
+    const cut = breakAt > 0 ? breakAt : CHUNK_MAX;
+    pieces.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest !== "") pieces.push(rest);
+  return pieces;
+}
+
+// src/lib/readAloudPlayer.ts
+function sameScope(left, right) {
+  return left !== void 0 && right !== void 0 && left.machineId === right.machineId && left.sessionId === right.sessionId;
+}
+function isPlaybackBlocked(error) {
+  return typeof error === "object" && error !== null && "name" in error && error.name === "NotAllowedError";
+}
+async function speakPieces(pieces, synthesize, signal) {
+  const first = pieces[0];
+  if (first === void 0) return;
+  let next = synthesize(first, signal);
+  for (let index = 0; index < pieces.length; index += 1) {
+    const play = await next;
+    if (signal.aborted) return;
+    const following = pieces[index + 1];
+    if (following !== void 0) {
+      next = synthesize(following, signal);
+      next.catch(() => void 0);
+    }
+    await play(signal);
+    if (signal.aborted) return;
+  }
+}
+var READING_LINE = { text: "Reading the reply\u2026 tap Voice to stop", severity: "info" };
+var PAUSED_LINE = { text: "Paused: the app went to the background", severity: "info" };
+var BLOCKED_LINE = { text: "Tap Voice to allow speech on this device", severity: "problem" };
+var NO_WORDS_LINE = { text: "This reply has no words to read", severity: "info" };
+var STOPPED_LINE = { text: "Speech stopped", severity: "problem" };
+var ReadAloudPlayer = class {
+  constructor(deps) {
+    this.deps = deps;
+    this.state = { kind: "idle" };
+    this.effects = {
+      "stop-and-clear": () => {
+        this.stop();
+        this.setState({ kind: "idle" });
+      },
+      "replace-queue": (payload) => {
+        this.stop();
+        if (payload.request !== void 0) this.start(payload.request);
+      },
+      "pause-reported": () => {
+        this.endWith(PAUSED_LINE);
+      },
+      "stop-and-report": (payload) => {
+        this.endWith(payload.line ?? STOPPED_LINE);
+      },
+      ignore: () => void 0
+    };
+  }
+  read(request) {
+    this.step({ kind: "newer-reply" }, { request });
+  }
+  runStarted(scope) {
+    this.step({ kind: "run-started", playingSession: sameScope(this.scope(), scope) });
+  }
+  runStopped(scope) {
+    this.step({ kind: "run-stopped", playingSession: sameScope(this.scope(), scope) });
+  }
+  sessionLeft(scope) {
+    this.step({ kind: "session-left", playingSession: sameScope(this.scope(), scope) });
+  }
+  micOpened() {
+    this.step({ kind: "mic-opened" });
+  }
+  voiceTapped() {
+    this.step({ kind: "voice-tapped" });
+  }
+  pageHidden() {
+    this.step({ kind: "page-hidden" });
+  }
+  /** A status line for a session that is not about playing (a run whose end could not be read). */
+  notice(scope, line) {
+    this.stop();
+    this.setState({ kind: "notice", scope, line });
+  }
+  /** Whether a reading for this session (and this source, when given) is being prepared or played. */
+  isReading(scope, source) {
+    if (this.state.kind !== "reading" || !sameScope(this.state.request.scope, scope)) return false;
+    return source === void 0 || sameSource(this.state.request.source, source);
+  }
+  status(scope) {
+    if (this.state.kind === "reading") return sameScope(this.state.request.scope, scope) ? READING_LINE : void 0;
+    if (this.state.kind === "notice") return sameScope(this.state.scope, scope) ? this.state.line : void 0;
+    return void 0;
+  }
+  dispose() {
+    this.stop();
+    this.state = { kind: "idle" };
+  }
+  scope() {
+    if (this.state.kind === "reading") return this.state.request.scope;
+    if (this.state.kind === "notice") return this.state.scope;
+    return void 0;
+  }
+  step(event, payload = {}) {
+    const presence = this.state.kind;
+    this.effects[playbackStep(event, presence)](payload);
+  }
+  endWith(line) {
+    const scope = this.scope();
+    this.stop();
+    this.setState(scope === void 0 ? { kind: "idle" } : { kind: "notice", scope, line });
+  }
+  stop() {
+    if (this.state.kind === "reading") this.state.controller.abort();
+  }
+  start(request) {
+    const controller = new AbortController();
+    this.setState({ kind: "reading", request, controller });
+    void this.perform(request, controller.signal);
+  }
+  async perform(request, signal) {
+    let playing = false;
+    try {
+      const words = await request.words(signal);
+      if (signal.aborted) return;
+      if (words.kind === "notice") {
+        this.setState({ kind: "notice", scope: request.scope, line: words.line });
+        return;
+      }
+      const lang = speechLanguage(words.text);
+      const pieces = speechChunks(cutForSpeech(speakableText(words.text, lang), this.deps.maxChars(), lang));
+      if (pieces.length === 0) {
+        this.setState({ kind: "notice", scope: request.scope, line: NO_WORDS_LINE });
+        return;
+      }
+      const synthesize = await this.deps.engine().open(signal);
+      if (signal.aborted) return;
+      playing = true;
+      await speakPieces(pieces, synthesize, signal);
+      if (!signal.aborted) this.setState({ kind: "idle" });
+    } catch (error) {
+      if (signal.aborted) return;
+      const line = isPlaybackBlocked(error) ? BLOCKED_LINE : { text: `${playing ? "Speech stopped" : "Cannot read aloud"}: ${this.deps.describeError(error)}`, severity: "problem" };
+      this.step({ kind: "chunk-failed" }, { line });
+    }
+  }
+  setState(next) {
+    const previous = this.state;
+    this.state = next;
+    if (previous.kind === "reading") previous.request.onChange?.();
+    if (next.kind === "reading" && next !== previous) next.request.onChange?.();
+    this.deps.onChange();
+  }
+};
+function sameSource(left, right) {
+  return left.kind === "message" ? right.kind === "message" && left.messageId === right.messageId : right.kind === "reply";
+}
+
+// src/lib/azureTextToSpeech.ts
+var OUTPUT_FORMAT = "audio-24khz-48kbitrate-mono-mp3";
+var XML_ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" };
+function escapeXml(text) {
+  return text.replace(/[&<>"']/gu, (character) => XML_ESCAPES[character] ?? character);
+}
+function voiceLocale(voice) {
+  return voice.split("-").slice(0, 2).join("-");
+}
+function azureSpeechSsml(text, voice) {
+  return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${escapeXml(voiceLocale(voice))}"><voice name="${escapeXml(voice)}">${escapeXml(text)}</voice></speak>`;
+}
+function azureSpeechEndpoint(region) {
+  return `https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`;
+}
+async function synthesizeAzureSpeech(request, signal, fetchImpl) {
+  const response = await fetchImpl(azureSpeechEndpoint(request.credential.region), {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${request.credential.token}`,
+      "Content-Type": "application/ssml+xml",
+      "X-Microsoft-OutputFormat": OUTPUT_FORMAT
+    },
+    body: azureSpeechSsml(request.text, request.voice),
+    signal
+  });
+  if (!response.ok) throw new Error(`Azure Speech answered ${String(response.status)}`);
+  return await response.blob();
+}
+
+// src/lib/speechEngines.ts
+var SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
+function playThroughElement(audio, blob) {
+  return (signal) => new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const settle = (error) => {
+      audio.onended = null;
+      audio.onerror = null;
+      signal.removeEventListener("abort", onAbort);
+      URL.revokeObjectURL(url);
+      if (error === void 0) resolve();
+      else reject(error);
+    };
+    const onAbort = () => {
+      audio.pause();
+      settle();
+    };
+    if (signal.aborted) {
+      settle();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    audio.onended = () => {
+      settle();
+    };
+    audio.onerror = () => {
+      settle(new Error("the audio could not be played"));
+    };
+    audio.src = url;
+    audio.play().catch((error) => {
+      settle(error);
+    });
+  });
+}
+function createAzureSpeechEngine(deps) {
+  let unlocked = false;
+  return {
+    unlock: () => {
+      if (unlocked) return;
+      unlocked = true;
+      const audio = deps.audio();
+      if (!audio.paused) return;
+      audio.src = SILENCE;
+      audio.play().catch(() => void 0);
+    },
+    open: async () => {
+      const credential = await deps.requestToken();
+      const voice = deps.voice();
+      return async (text, signal) => {
+        const blob = await synthesizeAzureSpeech({ credential, voice, text }, signal, deps.fetch);
+        return playThroughElement(deps.audio(), blob);
+      };
+    }
+  };
+}
+function createBrowserSpeechEngine(synthesis) {
+  let unlocked = false;
+  return {
+    unlock: () => {
+      if (unlocked) return;
+      unlocked = true;
+      synthesis.speak(new SpeechSynthesisUtterance(""));
+    },
+    open: () => Promise.resolve((text) => Promise.resolve((signal) => new Promise((resolve, reject) => {
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = speechLanguage(text) === "zh" ? "zh-CN" : "en-US";
+      const onAbort = () => {
+        synthesis.cancel();
+        resolve();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      utterance.onend = () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      utterance.onerror = (event) => {
+        signal.removeEventListener("abort", onAbort);
+        if (event.error === "interrupted" || event.error === "canceled") resolve();
+        else if (event.error === "not-allowed") reject(new DOMException("the browser voice needs a tap first", "NotAllowedError"));
+        else reject(new Error(`the browser voice failed (${event.error})`));
+      };
+      synthesis.speak(utterance);
+    })))
+  };
+}
+
+// src/readAloud.ts
+var READ_REPLIES_KEY = "pi-web-voice.read-replies";
+var REPLY_NOTICES = {
+  "no-text": { text: "The last reply has no text to read", severity: "info" },
+  "not-ready": { text: "This machine is still starting; try again", severity: "info" },
+  unreadable: { text: "This session's transcript cannot be read", severity: "problem" },
+  unsupported: { text: "Reading the last reply needs a newer PI WEB on this machine", severity: "problem" }
+};
+var NO_CWD_LINE = { text: "Cannot read this reply here", severity: "problem" };
+var UNKNOWN_END_LINE = { text: "Could not tell how the run ended; tap Voice to hear the last reply", severity: "info" };
+function isReplyNoticeKind(kind) {
+  return Object.hasOwn(REPLY_NOTICES, kind);
+}
+function field(value, key) {
+  return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
+}
+function scopeKey(scope) {
+  return JSON.stringify([scope.machineId, scope.sessionId]);
+}
+function factScope(session) {
+  return { machineId: session.machineId, sessionId: session.sessionId };
+}
+function composerScope(composer) {
+  const { machineId, sessionId } = composer;
+  return machineId === void 0 || sessionId === void 0 ? void 0 : { machineId, sessionId };
+}
+function readRepliesOn() {
+  try {
+    return localStorage.getItem(READ_REPLIES_KEY) === "on";
+  } catch {
+    return false;
+  }
+}
+function storeReadReplies(on) {
+  try {
+    if (on) localStorage.setItem(READ_REPLIES_KEY, "on");
+    else localStorage.removeItem(READ_REPLIES_KEY);
+  } catch {
+  }
+}
+function pageVisible() {
+  return typeof document === "undefined" || document.visibilityState === "visible";
+}
+var ROW_STYLE = "display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:44px;box-sizing:border-box;padding:0 12px;border:1px solid var(--pi-border);border-radius:8px;background:var(--pi-surface);color:var(--pi-text);font:inherit;text-align:left;cursor:pointer";
+var NOTE_STYLE = "margin:0;color:var(--pi-muted);font-size:0.9em";
+function createReadAloud(context, deps) {
+  const { html, svg } = context;
+  let ownMachineId;
+  let onScreen;
+  let redrawComposer;
+  let audio;
+  const cwds = /* @__PURE__ */ new Map();
+  const azure = createAzureSpeechEngine({
+    audio: () => audio ??= new Audio(),
+    requestToken: deps.requestToken,
+    voice: () => deps.settings().voice,
+    fetch: globalThis.fetch.bind(globalThis)
+  });
+  const browserVoice = typeof speechSynthesis === "undefined" ? void 0 : createBrowserSpeechEngine(speechSynthesis);
+  const speechless = { unlock: () => void 0, open: () => Promise.reject(new Error("this browser cannot speak")) };
+  function engine() {
+    return deps.settings().engine === "azure" ? azure : browserVoice;
+  }
+  const player = new ReadAloudPlayer({
+    engine: () => engine() ?? speechless,
+    maxChars: () => deps.settings().maxChars,
+    onChange: () => {
+      redrawComposer?.();
+    },
+    describeError: (error) => context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error))
+  });
+  function rememberCwd(scope, cwd) {
+    if (cwd !== void 0 && cwd !== "") cwds.set(scopeKey(scope), cwd);
+  }
+  function cwdOf(scope) {
+    return cwds.get(scopeKey(scope)) ?? context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.cwd;
+  }
+  function learnComposer(composer2) {
+    redrawComposer = composer2.requestUpdate;
+    ownMachineId ??= composer2.machineId;
+    const scope = composerScope(composer2);
+    if (scope !== void 0 && composer2.signal?.aborted !== true) onScreen = scope;
+  }
+  async function latestReplyWords(scope, cwd) {
+    if (cwd === void 0) return { kind: "notice", line: NO_CWD_LINE };
+    if (context.callOperation === void 0) return { kind: "notice", line: REPLY_NOTICES.unsupported };
+    const answer = await context.callOperation("reply.latest", { sessionId: scope.sessionId, cwd });
+    const kind = field(answer, "kind");
+    const text = field(answer, "text");
+    if (kind === "reply" && typeof text === "string") return { kind: "speak", text };
+    if (typeof kind === "string" && isReplyNoticeKind(kind)) return { kind: "notice", line: REPLY_NOTICES[kind] };
+    throw new Error("the machine's answer about the last reply was not understood");
+  }
+  function readLastReply(scope, cwd) {
+    player.read({ scope, source: { kind: "reply" }, words: () => latestReplyWords(scope, cwd) });
+  }
+  const runEndExecutors = {
+    "read-reply": readLastReply,
+    "say-failed": (scope) => {
+      const text = runFailedSentence(deps.settings().voice.startsWith("zh") ? "zh" : "en");
+      player.read({ scope, source: { kind: "reply" }, words: () => Promise.resolve({ kind: "speak", text }) });
+    },
+    "report-unknown": (scope) => {
+      player.notice(scope, UNKNOWN_END_LINE);
+    },
+    silent: () => void 0
+  };
+  function onRunEnded(fact) {
+    const scope = factScope(fact.session);
+    rememberCwd(scope, fact.session.cwd);
+    if (scope.machineId !== ownMachineId || !sameScope(onScreen, scope)) return;
+    if (fact.outcome === "stopped") player.runStopped(scope);
+    const reading = runEndReading({ outcome: fact.outcome, askedBy: fact.askedBy, readReplies: readRepliesOn(), pageVisible: pageVisible() });
+    runEndExecutors[reading](scope, fact.session.cwd);
+  }
+  const onVisibilityChange = () => {
+    if (!pageVisible()) player.pageHidden();
+  };
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibilityChange);
+  const unsubscribers = [
+    context.sessions?.onDidStartRun((fact) => {
+      rememberCwd(factScope(fact.session), fact.session.cwd);
+      player.runStarted(factScope(fact.session));
+    }),
+    context.sessions?.onDidEndRun(onRunEnded),
+    context.on?.("session-selected", (event) => {
+      if (event.machineId !== void 0) onScreen = { machineId: event.machineId, sessionId: event.sessionId };
+    }),
+    context.on?.("session-left", (event) => {
+      if (sameScope(onScreen, event)) onScreen = void 0;
+      player.sessionLeft(event);
+    })
+  ];
+  const icons = {
+    speaker: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>`,
+    stop: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`
+  };
+  function engineLabel() {
+    const settings = deps.settings();
+    return settings.engine === "azure" ? `Speaks with the Azure voice ${settings.voice}.` : "Speaks with the browser voice (lower quality).";
+  }
+  function toggleReadReplies(event) {
+    storeReadReplies(!readRepliesOn());
+    const on = readRepliesOn();
+    const target = event.currentTarget;
+    if (target instanceof HTMLElement) {
+      target.setAttribute("aria-checked", String(on));
+      const state = target.querySelector("[data-switch-state]");
+      if (state !== null) state.textContent = on ? "On" : "Off";
+    }
+    redrawComposer?.();
+  }
+  function openDialog(scope) {
+    const ui = context.ui;
+    if (ui === void 0) return;
+    let handle;
+    const close = () => {
+      handle?.close();
+    };
+    const on = readRepliesOn();
+    const cwd = scope === void 0 ? void 0 : cwdOf(scope);
+    handle = ui.showDialog({
+      label: "Voice on this device",
+      presentation: "alert",
+      content: html`<div style="display:grid;gap:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+          <strong>Voice on this device</strong>
+          <button type="button" aria-label="Close" title="Close" style="display:inline-grid;place-items:center;min-width:44px;min-height:44px;border:0;background:none;color:inherit;cursor:pointer" @click=${close}>${ui.renderCloseIcon?.() ?? "Close"}</button>
+        </div>
+        <p style=${NOTE_STYLE}>${engineLabel()}</p>
+        ${context.sessions === void 0 ? html`<p style=${NOTE_STYLE}>Reading replies as they end needs a newer PI WEB.</p>` : html`<button type="button" role="switch" aria-checked=${String(on)} style=${ROW_STYLE} @click=${toggleReadReplies}>
+              <span>Read replies aloud</span><span data-switch-state>${on ? "On" : "Off"}</span>
+            </button>
+            <p style=${NOTE_STYLE}>Each reply that ends while this page is on screen, on this device only.</p>`}
+        ${scope === void 0 ? null : html`<button type="button" style=${ROW_STYLE} @click=${() => {
+        close();
+        readLastReply(scope, cwd);
+      }}>Read the last reply</button>`}
+      </div>`
+    });
+  }
+  const composer = {
+    id: "voice",
+    slot: "trailing",
+    title: "Voice",
+    icon: icons.speaker,
+    available: (composerContext) => {
+      learnComposer(composerContext);
+      return context.ui !== void 0 && engine() !== void 0;
+    },
+    enabled: (composerContext) => composerContext.sessionId !== void 0,
+    presentation: (composerContext) => {
+      const reading = player.isReading(composerScope(composerContext));
+      if (context.sessions === void 0) return reading ? { title: "Stop reading", icon: icons.stop } : void 0;
+      const pressed = readRepliesOn();
+      if (reading) return { title: "Stop reading", icon: icons.stop, pressed };
+      return pressed ? { title: "Voice: reading replies aloud", pressed } : { pressed };
+    },
+    status: (composerContext) => player.status(composerScope(composerContext)),
+    run: (composerContext) => {
+      engine()?.unlock();
+      const scope = composerScope(composerContext);
+      const wasReading = player.isReading(scope);
+      player.voiceTapped();
+      if (!wasReading) openDialog(scope);
+    }
+  };
+  return {
+    composer,
+    micOpened: () => {
+      player.micOpened();
+    },
+    dispose: () => {
+      for (const unsubscribe of unsubscribers) unsubscribe?.();
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
+      player.dispose();
+      audio?.pause();
+    }
+  };
 }
 
 // src/composerVoice.ts
@@ -840,6 +1504,7 @@ var plugin = {
   name: "Voice",
   activate: (context) => {
     let config = parseVoiceSettings(context.settings);
+    let readAloudSettings = parseReadAloudSettings(context.settings);
     const runs = /* @__PURE__ */ new Set();
     function runOf(composer) {
       const key = composerScopeKey(composer);
@@ -847,8 +1512,10 @@ var plugin = {
     }
     const unsubscribe = context.on?.("settings-changed", (event) => {
       config = parseVoiceSettings(event.settings);
+      readAloudSettings = parseReadAloudSettings(event.settings);
     });
     const requestToken = speechTokenRequester(context.callOperation ?? (() => Promise.reject(new Error("This host does not offer plugin requests."))));
+    const readAloud = createReadAloud(context, { settings: () => readAloudSettings, requestToken });
     function startRun(composer) {
       const previous = runOf(composer);
       if (previous !== void 0) runs.delete(previous);
@@ -912,12 +1579,14 @@ var plugin = {
           },
           run: async (composer) => {
             if (!dictationOffered(config) || composer.signal?.aborted === true) return;
+            readAloud.micOpened();
             await runFor(composer).controller.toggle(config);
           }
-        }]
+        }, readAloud.composer]
       },
       dispose: () => {
         unsubscribe?.();
+        readAloud.dispose();
         for (const run of runs.values()) void run.controller.stop();
         runs.clear();
       }

@@ -1,0 +1,277 @@
+import type { ComposerContribution, ComposerRuntimeContext, ComposerStatusLine, PluginActivationContext, PluginDialogHandle, SessionFactScope, SessionRunEndedFact } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
+import { ReadAloudPlayer, sameScope, type ReadingWords, type SpeechEngine, type SpeechScope } from "./lib/readAloudPlayer.js";
+import { runEndReading, type RunEndReading } from "./lib/playbackStep.js";
+import { runFailedSentence } from "./lib/speakableText.js";
+import { createAzureSpeechEngine, createBrowserSpeechEngine } from "./lib/speechEngines.js";
+import type { SpeechCredential } from "./lib/speechTokenRequest.js";
+import type { LatestReply } from "./server/latestReply.js";
+import type { ReadAloudSettings } from "./voiceSettings.js";
+
+/**
+ * Reading replies aloud: the composer's Voice control and its dialog, and the
+ * auto-read that follows runs ending on screen.
+ *
+ * Only the session on screen speaks, and only on this plugin copy's own
+ * machine: with several machines every copy hears every fact, and the copy
+ * whose composer the host draws is the one that answers.
+ * "Read replies aloud" is this device's choice, kept in this browser, off
+ * until the reader turns it on.
+ */
+
+const READ_REPLIES_KEY = "pi-web-voice.read-replies";
+
+export interface ReadAloud {
+  readonly composer: ComposerContribution;
+  /** The microphone is opening (Dictate): speech stops so it does not dictate itself. */
+  micOpened(): void;
+  dispose(): void;
+}
+
+type ReplyNoticeKind = Exclude<LatestReply["kind"], "reply">;
+
+const REPLY_NOTICES: Readonly<Record<ReplyNoticeKind, ComposerStatusLine>> = {
+  "no-text": { text: "The last reply has no text to read", severity: "info" },
+  "not-ready": { text: "This machine is still starting; try again", severity: "info" },
+  unreadable: { text: "This session's transcript cannot be read", severity: "problem" },
+  unsupported: { text: "Reading the last reply needs a newer PI WEB on this machine", severity: "problem" },
+};
+
+const NO_CWD_LINE: ComposerStatusLine = { text: "Cannot read this reply here", severity: "problem" };
+const UNKNOWN_END_LINE: ComposerStatusLine = { text: "Could not tell how the run ended; tap Voice to hear the last reply", severity: "info" };
+
+function isReplyNoticeKind(kind: string): kind is ReplyNoticeKind {
+  return Object.hasOwn(REPLY_NOTICES, kind);
+}
+
+function field(value: unknown, key: string): unknown {
+  return typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined;
+}
+
+function scopeKey(scope: SpeechScope): string {
+  return JSON.stringify([scope.machineId, scope.sessionId]);
+}
+
+function factScope(session: SessionFactScope): SpeechScope {
+  return { machineId: session.machineId, sessionId: session.sessionId };
+}
+
+function composerScope(composer: Pick<ComposerRuntimeContext, "machineId" | "sessionId">): SpeechScope | undefined {
+  const { machineId, sessionId } = composer;
+  return machineId === undefined || sessionId === undefined ? undefined : { machineId, sessionId };
+}
+
+function readRepliesOn(): boolean {
+  try {
+    return localStorage.getItem(READ_REPLIES_KEY) === "on";
+  } catch {
+    return false;
+  }
+}
+
+function storeReadReplies(on: boolean): void {
+  try {
+    if (on) localStorage.setItem(READ_REPLIES_KEY, "on");
+    else localStorage.removeItem(READ_REPLIES_KEY);
+  } catch {
+    // The switch reads the stored value back, so a browser that keeps nothing shows "Off".
+  }
+}
+
+function pageVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState === "visible";
+}
+
+const ROW_STYLE = "display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:44px;box-sizing:border-box;padding:0 12px;border:1px solid var(--pi-border);border-radius:8px;background:var(--pi-surface);color:var(--pi-text);font:inherit;text-align:left;cursor:pointer";
+const NOTE_STYLE = "margin:0;color:var(--pi-muted);font-size:0.9em";
+
+export function createReadAloud(context: PluginActivationContext, deps: {
+  readonly settings: () => ReadAloudSettings;
+  readonly requestToken: () => Promise<SpeechCredential>;
+}): ReadAloud {
+  const { html, svg } = context;
+  let ownMachineId: string | undefined;
+  let onScreen: SpeechScope | undefined;
+  let redrawComposer: (() => void) | undefined;
+  let audio: HTMLAudioElement | undefined;
+  const cwds = new Map<string, string>();
+
+  const azure = createAzureSpeechEngine({
+    audio: () => (audio ??= new Audio()),
+    requestToken: deps.requestToken,
+    voice: () => deps.settings().voice,
+    fetch: globalThis.fetch.bind(globalThis),
+  });
+  const browserVoice = typeof speechSynthesis === "undefined" ? undefined : createBrowserSpeechEngine(speechSynthesis);
+  const speechless: SpeechEngine = { unlock: () => undefined, open: () => Promise.reject(new Error("this browser cannot speak")) };
+
+  function engine(): SpeechEngine | undefined {
+    return deps.settings().engine === "azure" ? azure : browserVoice;
+  }
+
+  const player = new ReadAloudPlayer({
+    engine: () => engine() ?? speechless,
+    maxChars: () => deps.settings().maxChars,
+    onChange: () => { redrawComposer?.(); },
+    describeError: (error) => context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error)),
+  });
+
+  function rememberCwd(scope: SpeechScope, cwd: string | undefined): void {
+    if (cwd !== undefined && cwd !== "") cwds.set(scopeKey(scope), cwd);
+  }
+
+  function cwdOf(scope: SpeechScope): string | undefined {
+    return cwds.get(scopeKey(scope))
+      ?? context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.cwd;
+  }
+
+  /** The host draws this copy's composer only for its own machine, and only for the session on screen. */
+  function learnComposer(composer: ComposerRuntimeContext): void {
+    redrawComposer = composer.requestUpdate;
+    ownMachineId ??= composer.machineId;
+    const scope = composerScope(composer);
+    if (scope !== undefined && composer.signal?.aborted !== true) onScreen = scope;
+  }
+
+  async function latestReplyWords(scope: SpeechScope, cwd: string | undefined): Promise<ReadingWords> {
+    if (cwd === undefined) return { kind: "notice", line: NO_CWD_LINE };
+    if (context.callOperation === undefined) return { kind: "notice", line: REPLY_NOTICES.unsupported };
+    const answer = await context.callOperation("reply.latest", { sessionId: scope.sessionId, cwd });
+    const kind = field(answer, "kind");
+    const text = field(answer, "text");
+    if (kind === "reply" && typeof text === "string") return { kind: "speak", text };
+    if (typeof kind === "string" && isReplyNoticeKind(kind)) return { kind: "notice", line: REPLY_NOTICES[kind] };
+    throw new Error("the machine's answer about the last reply was not understood");
+  }
+
+  function readLastReply(scope: SpeechScope, cwd: string | undefined): void {
+    player.read({ scope, source: { kind: "reply" }, words: () => latestReplyWords(scope, cwd) });
+  }
+
+  const runEndExecutors: Readonly<Record<RunEndReading, (scope: SpeechScope, cwd: string | undefined) => void>> = {
+    "read-reply": readLastReply,
+    "say-failed": (scope) => {
+      const text = runFailedSentence(deps.settings().voice.startsWith("zh") ? "zh" : "en");
+      player.read({ scope, source: { kind: "reply" }, words: () => Promise.resolve({ kind: "speak", text }) });
+    },
+    "report-unknown": (scope) => { player.notice(scope, UNKNOWN_END_LINE); },
+    silent: () => undefined,
+  };
+
+  function onRunEnded(fact: SessionRunEndedFact): void {
+    const scope = factScope(fact.session);
+    rememberCwd(scope, fact.session.cwd);
+    if (scope.machineId !== ownMachineId || !sameScope(onScreen, scope)) return;
+    if (fact.outcome === "stopped") player.runStopped(scope);
+    const reading = runEndReading({ outcome: fact.outcome, askedBy: fact.askedBy, readReplies: readRepliesOn(), pageVisible: pageVisible() });
+    runEndExecutors[reading](scope, fact.session.cwd);
+  }
+
+  const onVisibilityChange = (): void => {
+    if (!pageVisible()) player.pageHidden();
+  };
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibilityChange);
+
+  const unsubscribers = [
+    context.sessions?.onDidStartRun((fact) => {
+      rememberCwd(factScope(fact.session), fact.session.cwd);
+      player.runStarted(factScope(fact.session));
+    }),
+    context.sessions?.onDidEndRun(onRunEnded),
+    context.on?.("session-selected", (event) => {
+      if (event.machineId !== undefined) onScreen = { machineId: event.machineId, sessionId: event.sessionId };
+    }),
+    context.on?.("session-left", (event) => {
+      if (sameScope(onScreen, event)) onScreen = undefined;
+      player.sessionLeft(event);
+    }),
+  ];
+
+  const icons = {
+    speaker: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>`,
+    stop: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`,
+  };
+
+  function engineLabel(): string {
+    const settings = deps.settings();
+    return settings.engine === "azure" ? `Speaks with the Azure voice ${settings.voice}.` : "Speaks with the browser voice (lower quality).";
+  }
+
+  function toggleReadReplies(event: Event): void {
+    storeReadReplies(!readRepliesOn());
+    const on = readRepliesOn();
+    const target = event.currentTarget;
+    if (target instanceof HTMLElement) {
+      target.setAttribute("aria-checked", String(on));
+      const state = target.querySelector("[data-switch-state]");
+      if (state !== null) state.textContent = on ? "On" : "Off";
+    }
+    redrawComposer?.();
+  }
+
+  function openDialog(scope: SpeechScope | undefined): void {
+    const ui = context.ui;
+    if (ui === undefined) return;
+    let handle: PluginDialogHandle | undefined;
+    const close = (): void => { handle?.close(); };
+    const on = readRepliesOn();
+    const cwd = scope === undefined ? undefined : cwdOf(scope);
+    handle = ui.showDialog({
+      label: "Voice on this device",
+      presentation: "alert",
+      content: html`<div style="display:grid;gap:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+          <strong>Voice on this device</strong>
+          <button type="button" aria-label="Close" title="Close" style="display:inline-grid;place-items:center;min-width:44px;min-height:44px;border:0;background:none;color:inherit;cursor:pointer" @click=${close}>${ui.renderCloseIcon?.() ?? "Close"}</button>
+        </div>
+        <p style=${NOTE_STYLE}>${engineLabel()}</p>
+        ${context.sessions === undefined
+          ? html`<p style=${NOTE_STYLE}>Reading replies as they end needs a newer PI WEB.</p>`
+          : html`<button type="button" role="switch" aria-checked=${String(on)} style=${ROW_STYLE} @click=${toggleReadReplies}>
+              <span>Read replies aloud</span><span data-switch-state>${on ? "On" : "Off"}</span>
+            </button>
+            <p style=${NOTE_STYLE}>Each reply that ends while this page is on screen, on this device only.</p>`}
+        ${scope === undefined
+          ? null
+          : html`<button type="button" style=${ROW_STYLE} @click=${() => { close(); readLastReply(scope, cwd); }}>Read the last reply</button>`}
+      </div>`,
+    });
+  }
+
+  const composer: ComposerContribution = {
+    id: "voice",
+    slot: "trailing",
+    title: "Voice",
+    icon: icons.speaker,
+    available: (composerContext) => {
+      learnComposer(composerContext);
+      return context.ui !== undefined && engine() !== undefined;
+    },
+    enabled: (composerContext) => composerContext.sessionId !== undefined,
+    presentation: (composerContext) => {
+      const reading = player.isReading(composerScope(composerContext));
+      if (context.sessions === undefined) return reading ? { title: "Stop reading", icon: icons.stop } : undefined;
+      const pressed = readRepliesOn();
+      if (reading) return { title: "Stop reading", icon: icons.stop, pressed };
+      return pressed ? { title: "Voice: reading replies aloud", pressed } : { pressed };
+    },
+    status: (composerContext) => player.status(composerScope(composerContext)),
+    run: (composerContext) => {
+      engine()?.unlock();
+      const scope = composerScope(composerContext);
+      const wasReading = player.isReading(scope);
+      player.voiceTapped();
+      if (!wasReading) openDialog(scope);
+    },
+  };
+
+  return {
+    composer,
+    micOpened: () => { player.micOpened(); },
+    dispose: () => {
+      for (const unsubscribe of unsubscribers) unsubscribe?.();
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
+      player.dispose();
+      audio?.pause();
+    },
+  };
+}

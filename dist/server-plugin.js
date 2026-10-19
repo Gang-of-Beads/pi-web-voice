@@ -43,6 +43,79 @@ function resolveAzureSpeechKey(settings, serverSettings) {
   return { kind: serverSettings === void 0 ? "no-key-older-host" : "no-key" };
 }
 
+// node_modules/@gang-of-beads/pi-web-plugin-api/dist/shared/apiTypes.js
+var PI_WEB_CAPABILITIES = {
+  pluginLifecycle: "plugins.lifecycle",
+  /** A plugin toggle applies live and the machine announces it with `plugins.changed` (B19 slice C). */
+  livePluginToggle: "plugins.live-toggle"
+};
+var SESSION_UNREAD_CWD_MAX_LENGTH = 32 * 1024;
+var SESSION_NOTIFICATION_MESSAGE_BYTES = 8 * 1024;
+
+// node_modules/@gang-of-beads/pi-web-plugin-api/dist/shared/capabilities.js
+var KNOWN_PI_WEB_CAPABILITIES = Object.values(PI_WEB_CAPABILITIES);
+var knownPiWebCapabilities = new Set(KNOWN_PI_WEB_CAPABILITIES);
+var WEB_RUNTIME_CAPABILITIES = [
+  PI_WEB_CAPABILITIES.pluginLifecycle,
+  PI_WEB_CAPABILITIES.livePluginToggle
+];
+var SESSIOND_RUNTIME_CAPABILITIES = [
+  PI_WEB_CAPABILITIES.livePluginToggle
+];
+var EFFECTIVE_CAPABILITY_REQUIREMENTS = {
+  [PI_WEB_CAPABILITIES.pluginLifecycle]: ["web"],
+  [PI_WEB_CAPABILITIES.livePluginToggle]: ["web", "sessiond"]
+};
+
+// node_modules/@gang-of-beads/pi-web-plugin-api/dist/server-plugin-api.js
+var SESSION_TRANSCRIPTS_NOT_READY = "session-transcripts-not-ready";
+
+// src/server/latestReply.ts
+function field(value, key) {
+  return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
+}
+function messageText(message) {
+  const content = field(message, "content");
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  return content.flatMap((part) => {
+    const text = field(part, "text");
+    return field(part, "type") === "text" && typeof text === "string" && text.trim() !== "" ? [text.trim()] : [];
+  }).join("\n\n");
+}
+function isFailedAttempt(message) {
+  return field(message, "stopReason") === "error" && field(message, "stoppedBy") !== "you";
+}
+function latestReplyText(messages) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    const role = field(message, "role");
+    if (role === "user") break;
+    if (role !== "assistant" || isFailedAttempt(message)) continue;
+    const text = messageText(message);
+    if (text !== "") return { kind: "reply", text };
+  }
+  return { kind: "no-text" };
+}
+function parseLatestReplyInput(input) {
+  const sessionId = field(input, "sessionId");
+  const cwd = field(input, "cwd");
+  if (typeof sessionId !== "string" || sessionId === "" || typeof cwd !== "string" || cwd === "") {
+    throw new Error("reply.latest needs a sessionId and a cwd.");
+  }
+  return { id: sessionId, cwd };
+}
+async function readLatestReply(port, ref) {
+  if (port === void 0) return { kind: "unsupported" };
+  try {
+    const page = await port.readMessages(ref);
+    return page === void 0 ? { kind: "unreadable" } : latestReplyText(page.messages);
+  } catch (error) {
+    if (error instanceof Error && error.message === SESSION_TRANSCRIPTS_NOT_READY) return { kind: "not-ready" };
+    throw error;
+  }
+}
+
 // src/server-plugin.ts
 var PRIVATE_KEY_PATH = "plugins.voice.serverSettings.azureSpeech.key";
 var PUBLIC_KEY_PATH = "plugins.voice.settings.azureSpeech.key";
@@ -80,7 +153,8 @@ var plugin = {
           if (!("config" in source)) return { configured: false, reason: health.message ?? "Azure Speech is not configured on this machine." };
           const token = await service.issue(source.config);
           return { configured: true, token, region: source.config.region, expiresInSeconds: 540 };
-        }
+        },
+        "reply.latest": async (input) => ({ ...await readLatestReply(context.ports?.sessionTranscripts, parseLatestReplyInput(input)) })
       },
       health: () => health
     };

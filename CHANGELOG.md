@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Read replies aloud.** A **Voice** button beside **Dictate** opens "Voice on this device": **Read replies aloud** (per device, off by default) reads the last reply when a run of the session on screen completes, says one line when it failed, and stays silent when it was stopped; **Read the last reply** reads it now. Replies are read as sentences (code, tables and links are summarised), stop after `speech.maxChars` (700) characters, and are spoken by the Azure voice `speech.voice` (`zh-CN-XiaoxiaoNeural`) with the existing token, or the browser's own voice without Azure Speech. A new run, Stop, dictation, leaving the session or the page going to the background stops speech. Needs a PI WEB release newer than 2.202610.14.
+
 ## 0.1.0
 
 - First release. The Voice plugin moves out of PI WEB's bundled plugins into this repository, unchanged in behaviour: the **Dictate** button in the composer, live dictation to Azure Speech, recorded clips, and the server part that keeps the Azure Speech key and hands the page a short-lived token. The plugin id stays `voice`, so existing `plugins.voice` `settings` and `serverSettings` keep applying.

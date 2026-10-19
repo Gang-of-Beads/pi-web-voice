@@ -29,6 +29,39 @@ export function parseVoiceSettings(settings: PluginSettings | undefined): PiWebS
   };
 }
 
+/**
+ * How replies are read aloud. Azure speaks when the install names an
+ * `azureSpeech` block (the same one dictation's token comes from); otherwise
+ * the browser's own voice does, which needs nothing configured because no
+ * audio leaves the device.
+ */
+export interface ReadAloudSettings {
+  readonly engine: "azure" | "browser";
+  /** `speech.voice`: the Azure voice name. */
+  readonly voice: string;
+  /** `speech.maxChars`: where a reading stops and says the rest is on screen. */
+  readonly maxChars: number;
+}
+
+export const DEFAULT_SPEECH_VOICE = "zh-CN-XiaoxiaoNeural";
+export const DEFAULT_SPEECH_MAX_CHARS = 700;
+
+/** A voice name is letters, digits, dashes and colons ("zh-CN-Xiaoxiao:DragonHDFlashLatestNeural"); anything else keeps the default. */
+const VOICE_NAME = /^[A-Za-z]{2,3}-[A-Za-z0-9]+-[A-Za-z0-9:-]+$/u;
+
+export function parseReadAloudSettings(settings: PluginSettings | undefined): ReadAloudSettings {
+  const azureSpeech = settings?.["azureSpeech"];
+  const speech = settings?.["speech"];
+  const record: Record<string, unknown> = typeof speech === "object" && speech !== null ? { ...speech } : {};
+  const voice = record["voice"];
+  const maxChars = record["maxChars"];
+  return {
+    engine: typeof azureSpeech === "object" && azureSpeech !== null ? "azure" : "browser",
+    voice: typeof voice === "string" && VOICE_NAME.test(voice) ? voice : DEFAULT_SPEECH_VOICE,
+    maxChars: typeof maxChars === "number" && Number.isInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULT_SPEECH_MAX_CHARS,
+  };
+}
+
 function parseStreaming(value: unknown): PiWebSpeechStreamingConfig | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const record: Record<string, unknown> = { ...value };

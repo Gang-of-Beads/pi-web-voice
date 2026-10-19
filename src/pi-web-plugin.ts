@@ -6,7 +6,8 @@ import { speechTokenRequester } from "./lib/speechTokenRequest.js";
 import { VoiceController } from "./lib/voiceController.js";
 import { draftWithDictation } from "./lib/dictationDraft.js";
 import { isVoiceCaptureActive, type VoiceCaptureState } from "./lib/voiceCapture.js";
-import { parseVoiceSettings } from "./voiceSettings.js";
+import { parseReadAloudSettings, parseVoiceSettings } from "./voiceSettings.js";
+import { createReadAloud } from "./readAloud.js";
 import { dictationEnabled, dictationLabel, dictationOffered, dictationStatus } from "./composerVoice.js";
 import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
 
@@ -17,7 +18,8 @@ import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
  * is a composer contribution, its live report is a composer status line, its
  * text lands through the same insert path the keyboard uses, and its
  * configuration is the plugin's own namespaced block rather than a pair of
- * keys the core contract had to name.
+ * keys the core contract had to name. Reading replies aloud (readAloud.ts)
+ * adds the Voice control beside Dictate.
  */
 
 /**
@@ -43,6 +45,7 @@ const plugin: PiWebPlugin = {
   name: "Voice",
   activate: (context) => {
     let config: PiWebSpeechToTextConfig | undefined = parseVoiceSettings(context.settings);
+    let readAloudSettings = parseReadAloudSettings(context.settings);
     const runs = new Set<DictationRun>();
 
     function runOf(composer: ComposerRuntimeContext): DictationRun | undefined {
@@ -52,8 +55,10 @@ const plugin: PiWebPlugin = {
 
     const unsubscribe = context.on?.("settings-changed", (event: { settings: PluginSettings }) => {
       config = parseVoiceSettings(event.settings);
+      readAloudSettings = parseReadAloudSettings(event.settings);
     });
     const requestToken = speechTokenRequester(context.callOperation ?? (() => Promise.reject(new Error("This host does not offer plugin requests."))));
+    const readAloud = createReadAloud(context, { settings: () => readAloudSettings, requestToken });
 
     function startRun(composer: ComposerRuntimeContext): DictationRun {
       const previous = runOf(composer);
@@ -118,12 +123,14 @@ const plugin: PiWebPlugin = {
           },
           run: async (composer) => {
             if (!dictationOffered(config) || composer.signal?.aborted === true) return;
+            readAloud.micOpened();
             await runFor(composer).controller.toggle(config);
           },
-        }],
+        }, readAloud.composer],
       },
       dispose: () => {
         unsubscribe?.();
+        readAloud.dispose();
         for (const run of runs.values()) void run.controller.stop();
         runs.clear();
       },

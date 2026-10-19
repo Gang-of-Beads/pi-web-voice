@@ -1,9 +1,10 @@
 # pi-web-voice
 
-A [PI WEB](https://github.com/Gang-of-Beads/pi-web) plugin for dictation: a **Dictate** button in the composer turns what you say into prompt text.
+A [PI WEB](https://github.com/Gang-of-Beads/pi-web) plugin for voice: a **Dictate** button in the composer turns what you say into prompt text, and a **Voice** button reads the agent's replies aloud.
 
 - Live dictation streams to Azure Speech, and words appear in the draft while you speak.
 - Without streaming, the clip is recorded and sent to a speech-to-text endpoint when you stop, such as Azure Speech or a Whisper-compatible service.
+- Replies are read with an Azure neural voice, or with the browser's own voice when Azure Speech is not configured.
 - The Azure Speech key stays on the machine; the page only gets a token that expires.
 
 ## Requirements
@@ -11,6 +12,7 @@ A [PI WEB](https://github.com/Gang-of-Beads/pi-web) plugin for dictation: a **Di
 - A PI WEB release later than 2.202610.12. Earlier releases bundle their own copy of this plugin, which wins over an installed one (Settings → PI WEB plugins reports the duplicate id).
 - PI WEB opened over HTTPS (or on `localhost`): browsers allow the microphone only on a secure page. See [remote access](https://github.com/Gang-of-Beads/pi-web/blob/main/docs/install.md#remote-access).
 - A speech-to-text service you configure, such as an Azure Speech resource.
+- For reading replies aloud: a PI WEB release newer than 2.202610.14. On older releases the Voice dialog offers only **Read the last reply**, and says that reading replies as they end needs a newer PI WEB.
 
 ## Install
 
@@ -63,6 +65,37 @@ Then restart the session daemon and reload the tab; a changed `settings` or `ser
 - **Other services.** An `endpoint` with no `azureSpeech` block, such as a Whisper-compatible service on the same host, receives the clip as a form upload (`file`, plus `model` and `language` when set), without a credential.
 - **Sessions.** A dictation and its status line belong to the session you started it in. Switching to another session or machine stops the dictation and releases the microphone, and text that arrives afterwards goes into the draft of the session it was started in. A new session finishing its start while you dictate is not a switch: the dictation goes on in it.
 
+## Read replies aloud
+
+The **Voice** button (a speaker) sits beside **Dictate**. Tap it to open **Voice on this device**:
+
+- **Read replies aloud** (off until you turn it on): when a run of the session on screen ends, this device reads its last reply. The choice belongs to this browser; another phone or computer has its own. Only a page that is on screen speaks, and a run another device asked for is not read here.
+- **Read the last reply**: reads the session's last reply now.
+
+While something is read, the button shows a stop mark and a tap stops it; the composer's status line says what is going on. The button looks pressed while **Read replies aloud** is on.
+
+What is read, and what is not:
+
+| The run | What you hear |
+|---|---|
+| Completed | Its last reply. |
+| Failed | One line: "The run failed" (in Chinese for a Chinese voice). |
+| Stopped or interrupted | Nothing. |
+| Ended in a way the page could not tell | Nothing; the status line says so and offers the last reply. |
+
+- A reply is read as sentences: code blocks become "code block omitted", tables "a table with N rows", links their text, and a bare address "a link"; headings, lists and emphasis are read as plain words. Chinese words are used when at least 30 % of the reply's letters are Chinese.
+- A long reply stops after `speech.maxChars` characters, at the end of a sentence, and says the rest is on screen.
+- A run that only used tools has no words to read, and the status line says so; the reply before it is not read instead.
+- Speech stops when a new run starts in that session, when you press Stop, start dictating, leave the session, or the page goes to the background (it does not resume by itself).
+- On a phone, sound can only start after a tap: tap **Voice** once after opening the page.
+
+| Key | Meaning |
+|---|---|
+| `settings.speech.voice` | The Azure voice. Default `zh-CN-XiaoxiaoNeural`, which also reads English words in a Chinese reply. |
+| `settings.speech.maxChars` | Where a reading stops. Default `700`. |
+
+Without an `azureSpeech` block the browser's own voice reads, and the dialog says "browser voice (lower quality)". A browser with no voice of its own shows no Voice button.
+
 ### Move a key out of public settings
 
 Earlier PI WEB releases read the key from `settings.azureSpeech.key`. A key there still works, but every browser that opens PI WEB can read it. To move it:
@@ -89,11 +122,13 @@ When no token can be had, the composer says why and sends nothing.
 
 ## Privacy
 
-Voice sends your audio only to the services you configure, and only while you dictate.
+Voice sends your audio only to the services you configure, and only while you dictate. Reading aloud sends the reply's text, not audio.
 
 - **Microphone.** Pressing **Dictate** opens the microphone, after the browser's permission prompt; it is released when the dictation stops.
 - **Live dictation** connects from the page straight to `settings.streaming.url`.
 - **Recorded clips** are uploaded from the page to `settings.endpoint`, with `Authorization: Bearer <token>` when an `azureSpeech` block is set.
+- **Reading aloud** sends the words being read from the page to `https://<region>.tts.speech.microsoft.com` with the same token, and only while it reads. The page asks the server part for the last reply's words through the plugin's `reply.latest` operation. With the browser's own voice, the words stay on the device (some systems' voices are online services of their own).
+- **Read replies aloud** is stored in this browser's local storage (`pi-web-voice.read-replies`).
 - **Tokens.** The server part runs in the PI WEB session daemon, keeps the key, and exchanges it for a ten-minute token at `https://<resource>.cognitiveservices.azure.com/sts/v1.0/issueToken`, or `https://<region>.api.cognitive.microsoft.com/sts/v1.0/issueToken` without a `resource`. The page asks for a token through the plugin's `speech.token` operation.
 - **On disk.** The key sits in PI WEB's config file in plaintext; `serverSettings` keeps it from browsers, not from the machine.
 

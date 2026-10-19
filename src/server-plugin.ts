@@ -1,5 +1,6 @@
 import type { JsonValue, PiWebServerPlugin, ServerPluginHealth } from "@gang-of-beads/pi-web-plugin-api/server-plugin-api";
 import { createAzureSpeechTokenService, resolveAzureSpeechKey, type AzureSpeechKeySource } from "./server/azureSpeechToken.js";
+import { parseLatestReplyInput, readLatestReply } from "./server/latestReply.js";
 
 /**
  * Voice's server half.
@@ -13,6 +14,10 @@ import { createAzureSpeechTokenService, resolveAzureSpeechKey, type AzureSpeechK
  *
  * Unconfigured is a state, not a failure: the operation says the feature is
  * not configured, and why, rather than pretending to have minted something.
+ *
+ * Reading a reply aloud starts here too: `reply.latest` finds the last reply's
+ * words in this machine's transcript, so the page asks for words, not for a
+ * transcript to search.
  */
 
 const PRIVATE_KEY_PATH = "plugins.voice.serverSettings.azureSpeech.key";
@@ -55,6 +60,7 @@ const plugin: PiWebServerPlugin = {
           const token = await service.issue(source.config);
           return { configured: true, token, region: source.config.region, expiresInSeconds: 540 };
         },
+        "reply.latest": async (input): Promise<JsonValue> => ({ ...await readLatestReply(context.ports?.sessionTranscripts, parseLatestReplyInput(input)) }),
       },
       health: () => health,
     };
