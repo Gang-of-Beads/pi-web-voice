@@ -91,7 +91,7 @@ var PRIVATE_KEY_PATH = "plugins.voice.serverSettings.streaming.key";
 function nonEmpty(value) {
   return typeof value === "string" && value.trim() !== "" ? value.trim() : void 0;
 }
-var NEEDS_MODEL = {
+var MODEL_HINT = {
   "openai-realtime": "a transcription model such as gpt-4o-transcribe",
   deepgram: void 0
 };
@@ -110,8 +110,8 @@ function resolveStreamingToken(settings, serverSettings) {
     return { kind: "missing", message: `Live transcription refuses to send the key over ws:// to ${plainHost}; use wss://` };
   }
   const model = nonEmpty(streaming.model);
-  const modelNeed = NEEDS_MODEL[protocol];
-  if (model === void 0 && modelNeed !== void 0) missing.push(`plugins.voice.settings.streaming.model (${modelNeed})`);
+  const modelHint = MODEL_HINT[protocol];
+  if (model === void 0 && modelHint !== void 0) missing.push(`plugins.voice.settings.streaming.model (${modelHint})`);
   const key = nonEmpty(field(serverSettings?.["streaming"], "key"));
   if (serverSettings === void 0) {
     return { kind: "missing", message: `Live transcription through ${protocol}: this PI WEB does not pass private settings to plugins, so ${PRIVATE_KEY_PATH} cannot be read. Upgrade PI WEB.` };

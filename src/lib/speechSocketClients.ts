@@ -1,5 +1,5 @@
 import { decodeAzureFrame, encodeAzureAudioFrame, encodeAzureTextFrame } from "./azureSpeechFrames.js";
-import { decodeSpeechStreamEvent, type SpeechStreamEvent, type SpeechStreamProtocol } from "./speechStreamProtocols.js";
+import { decodeSpeechStreamEvent, joinQuery, type SpeechStreamEvent, type SpeechStreamProtocol } from "./speechStreamProtocols.js";
 import { encodePcm16Base64, pcm16Bytes } from "./pcmAudio.js";
 
 /**
@@ -50,10 +50,6 @@ function parseJson(data: unknown): unknown {
   }
 }
 
-function joinQuery(url: string, query: string): string {
-  return query === "" ? url : `${url}${url.includes("?") ? "&" : "?"}${query}`;
-}
-
 const azureSpeech: SpeechSocketClient = {
   sampleRate: 16_000,
   // The Bearer scheme's space MUST be percent-encoded: URLSearchParams
@@ -92,10 +88,12 @@ const openAiRealtime: SpeechSocketClient = {
   read: (data) => eventMessage(decodeSpeechStreamEvent("openai-realtime", parseJson(data))),
 };
 
+const DEEPGRAM_SAMPLE_RATE = 16_000;
+
 const deepgram: SpeechSocketClient = {
-  sampleRate: 16_000,
+  sampleRate: DEEPGRAM_SAMPLE_RATE,
   handshake: (url, token) => ({
-    url: joinQuery(url, "encoding=linear16&sample_rate=16000&channels=1&interim_results=true"),
+    url: joinQuery(url, `encoding=linear16&sample_rate=${String(DEEPGRAM_SAMPLE_RATE)}&channels=1&interim_results=true`),
     protocols: ["bearer", token],
   }),
   greeting: () => undefined,

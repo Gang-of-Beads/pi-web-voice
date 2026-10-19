@@ -87,11 +87,14 @@ const plugin: PiWebPlugin = {
     }
 
     /** Conversation mode listens only through a live recogniser: every utterance must end by itself, with words to show as they come. */
-    function listeningUnavailable(): string | undefined {
-      const route = chooseDictationRoute(config);
-      if (route.kind === "live") return undefined;
+    function cannotListenThrough(route: Exclude<DictationRoute, { kind: "live" }>): string {
       if (route.kind === "refused") return `Conversation listens through live transcription: ${route.reason}`;
       return "Conversation listens through live transcription; set plugins.voice.settings.endpoint and plugins.voice.settings.streaming.";
+    }
+
+    function listeningUnavailable(): string | undefined {
+      const route = chooseDictationRoute(config);
+      return route.kind === "live" ? undefined : cannotListenThrough(route);
     }
 
     function openListening(callbacks: ListeningCallbacks): { readonly stop: () => void } {
@@ -99,7 +102,8 @@ const plugin: PiWebPlugin = {
       for (const run of runs) void run.controller.stop();
       const route = chooseDictationRoute(config);
       if (route.kind !== "live") {
-        queueMicrotask(() => { callbacks.onFailed(listeningUnavailable() ?? "live transcription is not configured"); });
+        const reason = cannotListenThrough(route);
+        queueMicrotask(() => { callbacks.onFailed(reason); });
         return { stop: () => undefined };
       }
       const live = liveDictation(route.protocol, {

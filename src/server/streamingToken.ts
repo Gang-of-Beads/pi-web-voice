@@ -45,8 +45,12 @@ function nonEmpty(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
 }
 
-/** Whether a protocol needs `streaming.model`: an OpenAI transcription session transcribes nothing without one. */
-const NEEDS_MODEL: Readonly<Record<MintedProtocol, string | undefined>> = {
+/**
+ * What `streaming.model` should name, for the protocols that cannot go without
+ * one (an OpenAI transcription session transcribes nothing without a model);
+ * undefined where it may be left out (Deepgram uses its default model).
+ */
+const MODEL_HINT: Readonly<Record<MintedProtocol, string | undefined>> = {
   "openai-realtime": "a transcription model such as gpt-4o-transcribe",
   deepgram: undefined,
 };
@@ -66,8 +70,8 @@ export function resolveStreamingToken(settings: JsonObject, serverSettings: Json
     return { kind: "missing", message: `Live transcription refuses to send the key over ws:// to ${plainHost}; use wss://` };
   }
   const model = nonEmpty(streaming.model);
-  const modelNeed = NEEDS_MODEL[protocol];
-  if (model === undefined && modelNeed !== undefined) missing.push(`plugins.voice.settings.streaming.model (${modelNeed})`);
+  const modelHint = MODEL_HINT[protocol];
+  if (model === undefined && modelHint !== undefined) missing.push(`plugins.voice.settings.streaming.model (${modelHint})`);
   const key = nonEmpty(field(serverSettings?.["streaming"], "key"));
   if (serverSettings === undefined) {
     return { kind: "missing", message: `Live transcription through ${protocol}: this PI WEB does not pass private settings to plugins, so ${PRIVATE_KEY_PATH} cannot be read. Upgrade PI WEB.` };

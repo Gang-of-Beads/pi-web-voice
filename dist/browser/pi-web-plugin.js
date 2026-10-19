@@ -224,9 +224,11 @@ function isRecord(value) {
   return typeof value === "object" && value !== null;
 }
 var BROWSER_RECOGNISER_REASON = "The browser's own recogniser is not supported; set streaming.protocol to azure-speech, openai-realtime or deepgram.";
-function withQuery(url, entries) {
-  const query = entries.flatMap(([key, value]) => value === void 0 || value.trim() === "" ? [] : [`${key}=${encodeURIComponent(value.trim())}`]).join("&");
+function joinQuery(url, query) {
   return query === "" ? url : `${url}${url.includes("?") ? "&" : "?"}${query}`;
+}
+function withQuery(url, entries) {
+  return joinQuery(url, entries.flatMap(([key, value]) => value === void 0 || value.trim() === "" ? [] : [`${key}=${encodeURIComponent(value.trim())}`]).join("&"));
 }
 var SOCKET_URLS = {
   "azure-speech": (url, _config, language) => withQuery(url, [["language", language]]),
@@ -292,9 +294,6 @@ function parseJson(data) {
     return void 0;
   }
 }
-function joinQuery(url, query) {
-  return query === "" ? url : `${url}${url.includes("?") ? "&" : "?"}${query}`;
-}
 var azureSpeech = {
   sampleRate: 16e3,
   // The Bearer scheme's space MUST be percent-encoded: URLSearchParams
@@ -329,10 +328,11 @@ var openAiRealtime = {
   farewell: () => void 0,
   read: (data) => eventMessage(decodeSpeechStreamEvent("openai-realtime", parseJson(data)))
 };
+var DEEPGRAM_SAMPLE_RATE = 16e3;
 var deepgram = {
-  sampleRate: 16e3,
+  sampleRate: DEEPGRAM_SAMPLE_RATE,
   handshake: (url, token) => ({
-    url: joinQuery(url, "encoding=linear16&sample_rate=16000&channels=1&interim_results=true"),
+    url: joinQuery(url, `encoding=linear16&sample_rate=${String(DEEPGRAM_SAMPLE_RATE)}&channels=1&interim_results=true`),
     protocols: ["bearer", token]
   }),
   greeting: () => void 0,
@@ -352,7 +352,6 @@ var SPEECH_TOKEN_OPERATIONS = {
 };
 
 // src/lib/liveDictation.ts
-var AZURE_SAMPLE_RATE = SPEECH_SOCKET_CLIENTS["azure-speech"].sampleRate;
 var LiveDictation = class _LiveDictation {
   constructor(deps, protocol = "azure-speech") {
     this.requestId = "";
@@ -2661,18 +2660,21 @@ var plugin = {
         createLiveDictation: (onText, onError, protocol) => liveDictation(protocol, { onText, onError })
       }, callbacks);
     }
-    function listeningUnavailable() {
-      const route = chooseDictationRoute(config);
-      if (route.kind === "live") return void 0;
+    function cannotListenThrough(route) {
       if (route.kind === "refused") return `Conversation listens through live transcription: ${route.reason}`;
       return "Conversation listens through live transcription; set plugins.voice.settings.endpoint and plugins.voice.settings.streaming.";
+    }
+    function listeningUnavailable() {
+      const route = chooseDictationRoute(config);
+      return route.kind === "live" ? void 0 : cannotListenThrough(route);
     }
     function openListening(callbacks) {
       for (const run of runs) void run.controller.stop();
       const route = chooseDictationRoute(config);
       if (route.kind !== "live") {
+        const reason = cannotListenThrough(route);
         queueMicrotask(() => {
-          callbacks.onFailed(listeningUnavailable() ?? "live transcription is not configured");
+          callbacks.onFailed(reason);
         });
         return { stop: () => void 0 };
       }

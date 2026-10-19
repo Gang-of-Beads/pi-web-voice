@@ -35,9 +35,6 @@ export interface LiveDictationDeps {
   onEnded?: () => void;
 }
 
-/** The sample rate Azure's conversation endpoint expects. */
-export const AZURE_SAMPLE_RATE = SPEECH_SOCKET_CLIENTS["azure-speech"].sampleRate;
-
 export class LiveDictation {
   private readonly deps: LiveDictationDeps;
   private readonly protocol: SpeechStreamProtocol;

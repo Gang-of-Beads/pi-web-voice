@@ -108,9 +108,13 @@ export type SpeechStreamingPlan =
 
 const BROWSER_RECOGNISER_REASON = "The browser's own recogniser is not supported; set streaming.protocol to azure-speech, openai-realtime or deepgram.";
 
-function withQuery(url: string, entries: readonly (readonly [string, string | undefined])[]): string {
-  const query = entries.flatMap(([key, value]) => (value === undefined || value.trim() === "" ? [] : [`${key}=${encodeURIComponent(value.trim())}`])).join("&");
+/** Append an encoded query to a url that may already carry one. */
+export function joinQuery(url: string, query: string): string {
   return query === "" ? url : `${url}${url.includes("?") ? "&" : "?"}${query}`;
+}
+
+function withQuery(url: string, entries: readonly (readonly [string, string | undefined])[]): string {
+  return joinQuery(url, entries.flatMap(([key, value]) => (value === undefined || value.trim() === "" ? [] : [`${key}=${encodeURIComponent(value.trim())}`])).join("&"));
 }
 
 /**

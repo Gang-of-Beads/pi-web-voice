@@ -237,7 +237,8 @@ const MIC_OPEN: Readonly<Record<ConversationState, (duplex: Duplex) => boolean>>
  * The microphone streams to the recogniser while the conversation is on,
  * except while it speaks in auto-pause, while it presses Send, while the page
  * is hidden, and after the microphone itself failed (`micBroken`: opening it
- * again would only fail again; End and Start try afresh).
+ * again would only fail again; End and Start, or the page coming back, try
+ * afresh).
  */
 export function micWanted(state: ConversationState, duplex: Duplex, micBroken: boolean): boolean {
   return !micBroken && MIC_OPEN[state](duplex);

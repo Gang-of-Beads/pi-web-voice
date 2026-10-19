@@ -49,7 +49,7 @@ export interface ListeningCallbacks {
 }
 
 export interface Conversation {
-  /** Whether this page can hold a conversation at all (the host's members and dictation to listen with). */
+  /** Whether this page can hold a conversation at all (the host's members and live transcription to listen with). */
   offered(): boolean;
   isOn(scope: SpeechScope | undefined): boolean;
   /** A conversation is on for any session: the microphone is its alone. */

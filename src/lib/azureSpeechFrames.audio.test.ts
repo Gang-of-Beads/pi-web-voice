@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { encodeAzureAudioFrame } from "./azureSpeechFrames";
-import { AZURE_SAMPLE_RATE } from "./liveDictation";
+import { SPEECH_SOCKET_CLIENTS } from "./speechSocketClients";
 import { pcm16Bytes } from "./pcmAudio";
 
 /**
@@ -82,7 +82,7 @@ describe("the audio frame Azure accepts", () => {
  */
 describe("the audio format the header implies", () => {
   it("captures at the rate the service assumes by default", () => {
-    expect(AZURE_SAMPLE_RATE).toBe(16_000);
+    expect(SPEECH_SOCKET_CLIENTS["azure-speech"].sampleRate).toBe(16_000);
   });
 
   it("sends two bytes per sample, which is what 16-bit mono means", () => {
