@@ -638,6 +638,17 @@ var VoiceController = class {
   async stop() {
     if (isVoiceCaptureActive(this.state)) await this.toggle(this.activeConfig);
   }
+  /**
+   * Release the microphone and keep nothing: no transcription, no text. Used
+   * when what was being said no longer has anywhere to go (conversation mode
+   * paused or ended).
+   */
+  cancel() {
+    this.captureAttempt += 1;
+    this.closeLive();
+    this.deps.recorder.cancel();
+    if (this.state.kind !== "idle") this.setState({ kind: "idle" });
+  }
   closeLive() {
     const live = this.live;
     if (live === void 0) return;
@@ -825,6 +836,73 @@ function parseStreaming(value) {
 }
 function isProtocol(value) {
   return protocols.some((candidate) => candidate === value);
+}
+
+// src/lib/conversationStep.ts
+var STAY = (state) => ({ next: state, effect: "none" });
+function conversationStep(situation, event) {
+  const { state } = situation;
+  if (state === "off") {
+    if (event.kind !== "start") return STAY(state);
+    return situation.agentRunning ? { next: "waiting-for-agent", effect: "none" } : { next: "briefing", effect: "brief" };
+  }
+  switch (event.kind) {
+    case "stop":
+      return { next: "off", effect: "end" };
+    case "step-failed":
+      return { next: "failed", effect: "report-failure" };
+    case "page-hidden":
+      return state === "paused" ? STAY(state) : { next: "paused", effect: "pause" };
+    case "page-visible":
+      if (state !== "paused") return STAY(state);
+      return { next: situation.agentRunning ? "waiting-for-agent" : "ready", effect: "say-resumed" };
+    case "start":
+      return STAY(state);
+    case "run-started":
+      if (state === "waiting-for-agent" || state === "ready") return { next: "waiting-for-agent", effect: "stop-playback" };
+      return state === "confirming" ? { next: "waiting-for-agent", effect: "proposal-sent" } : STAY(state);
+    case "run-ended":
+      if (state !== "waiting-for-agent" && state !== "ready") return STAY(state);
+      if (event.outcome === "completed") return { next: "briefing", effect: "brief" };
+      return state === "waiting-for-agent" ? { next: "speaking", effect: "speak-run-end" } : STAY(state);
+    case "aux-answered":
+      if (state === "briefing") return { next: "speaking", effect: "speak-answer" };
+      if (state !== "thinking") return STAY(state);
+      if (event.intent === "propose" || event.intent === "revise") return { next: "confirming", effect: "propose" };
+      return { next: "speaking", effect: event.intent === "cancel" ? "cancel-proposal" : "speak-answer" };
+    case "nothing-to-report":
+      return state === "briefing" ? { next: "ready", effect: "report-nothing" } : STAY(state);
+    case "playback-done":
+      if (state !== "speaking") return STAY(state);
+      return { next: situation.proposal === "none" ? "ready" : "confirming", effect: "none" };
+    case "talk-tapped":
+      return talkTapped(situation);
+    case "utterance-final":
+      if (state !== "listening") return STAY(state);
+      if (event.heard) return { next: "thinking", effect: "ask-aux" };
+      return { next: situation.beforeListening === "failed" ? "ready" : situation.beforeListening, effect: "none" };
+  }
+}
+function talkTapped(situation) {
+  switch (situation.state) {
+    case "speaking":
+    case "ready":
+    case "waiting-for-agent":
+    case "failed":
+      return { next: "listening", effect: "listen" };
+    case "confirming":
+      return situation.proposal === "kept-out" ? { next: "confirming", effect: "write-kept-proposal" } : { next: "listening", effect: "listen" };
+    case "listening":
+      return { next: "listening", effect: "finish-listening" };
+    default:
+      return STAY(situation.state);
+  }
+}
+function micWanted(state) {
+  return state === "listening";
+}
+function proposalPlacement(draft, previousProposal) {
+  return draft.trim() === "" || draft === previousProposal ? "in-draft" : "kept-out";
 }
 
 // src/lib/playbackStep.ts
@@ -1098,29 +1176,36 @@ var ReadAloudPlayer = class {
     void this.perform(request, controller.signal);
   }
   async perform(request, signal) {
+    const end = await this.play(request, signal);
+    request.onEnd?.(signal.aborted ? { kind: "stopped" } : end);
+  }
+  async play(request, signal) {
+    const finished = { kind: "finished" };
     let playing = false;
     try {
       const words = await request.words(signal);
-      if (signal.aborted) return;
+      if (signal.aborted) return finished;
       if (words.kind === "notice") {
         this.setState({ kind: "notice", scope: request.scope, line: words.line });
-        return;
+        return finished;
       }
       const lang = speechLanguage(words.text);
       const pieces = speechChunks(cutForSpeech(speakableText(words.text, lang), this.deps.maxChars(), lang));
       if (pieces.length === 0) {
         this.setState({ kind: "notice", scope: request.scope, line: NO_WORDS_LINE });
-        return;
+        return finished;
       }
       const synthesize = await this.deps.engine().open(signal);
-      if (signal.aborted) return;
+      if (signal.aborted) return finished;
       playing = true;
       await speakPieces(pieces, synthesize, signal);
       if (!signal.aborted) this.setState({ kind: "idle" });
+      return finished;
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted) return finished;
       const line = isPlaybackBlocked(error) ? BLOCKED_LINE : { text: `${playing ? "Speech stopped" : "Cannot read aloud"}: ${this.deps.describeError(error)}`, severity: "problem" };
       this.step({ kind: "chunk-failed" }, { line });
+      return { kind: "failed", line };
     }
   }
   setState(next) {
@@ -1132,7 +1217,464 @@ var ReadAloudPlayer = class {
   }
 };
 function sameSource(left, right) {
-  return left.kind === "message" ? right.kind === "message" && left.messageId === right.messageId : right.kind === "reply";
+  return left.kind === "message" ? right.kind === "message" && left.messageId === right.messageId : right.kind === left.kind;
+}
+
+// src/composerVoice.ts
+function dictationOffered(config) {
+  return chooseDictationRoute(config).kind !== "unconfigured";
+}
+function dictationLabel(state, config) {
+  return voiceCaptureLabel(state, { streaming: chooseDictationRoute(config).kind === "live" });
+}
+function dictationEnabled(state, context) {
+  return context.sessionId !== void 0 && state.kind !== "transcribing";
+}
+function dictationStatus(state) {
+  if (state.kind === "idle") return void 0;
+  if (state.kind === "error") return { text: state.message, severity: "problem" };
+  if (state.kind === "unavailable") return { text: state.reason, severity: "problem" };
+  if (state.kind === "denied") return { text: "Microphone permission refused", severity: "problem" };
+  if (state.kind === "transcribing") return { text: "Transcribing\u2026", severity: "info" };
+  return { text: "Listening\u2026", severity: "info" };
+}
+
+// src/conversation.ts
+var CONVERSATION_SOURCE = { kind: "conversation" };
+var MAX_STATUS_WORDS = 60;
+var SPOKEN = {
+  zh: {
+    runEnded: { stopped: "\u8FD9\u6B21\u8FD0\u884C\u88AB\u505C\u6B62\u4E86\u3002", interrupted: "\u8FD9\u6B21\u8FD0\u884C\u88AB\u6253\u65AD\u4E86\u3002", unknown: "\u4E0D\u77E5\u9053\u8FD9\u6B21\u8FD0\u884C\u662F\u600E\u4E48\u7ED3\u675F\u7684\u3002" },
+    draftKept: "\u4F60\u7684\u8349\u7A3F\u91CC\u5DF2\u6709\u5185\u5BB9\uFF0C\u70B9 Voice \u66FF\u6362\u3002"
+  },
+  en: {
+    runEnded: { stopped: "The run was stopped.", interrupted: "The run was interrupted.", unknown: "Could not tell how the run ended." },
+    draftKept: "Your draft already has text; tap Voice to replace it."
+  }
+};
+function problem(text) {
+  return { text, severity: "problem" };
+}
+function info(text) {
+  return { text, severity: "info" };
+}
+var NO_GRANT_LINE = problem("Conversation needs a model granted to Voice in config");
+var NO_CWD_LINE = problem("Cannot read this session's reply here");
+var NOTHING_LINE = info("No reply to report yet; tap Talk to speak");
+var RESUMED_LINE = info("Resumed; tap Talk");
+var REFUSALS = {
+  "not-granted": (model) => `The model ${model} is not granted to Voice in config`,
+  "unknown-model": (model) => `This machine does not know the model ${model}`,
+  "no-auth": (model) => `The model ${model} has no login or key on this machine`,
+  "not-ready": () => "This machine is still starting; try again",
+  busy: () => "The model is busy with another Voice request; try again"
+};
+var TRANSCRIPT_LINES = {
+  "not-ready": problem("This machine is still starting; try again"),
+  unreadable: problem("This session's transcript cannot be read"),
+  unsupported: problem("Conversation needs a newer PI WEB on this machine")
+};
+var AUX_INTENTS = ["report", "answer", "propose", "revise", "cancel"];
+function field(value, key) {
+  return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
+}
+function answerEvent(answer) {
+  const kind = field(answer, "kind");
+  const failed = (line) => ({ event: { kind: "step-failed" }, payload: { line } });
+  if (kind === "answered") {
+    const speak = field(answer, "speak");
+    const intent = AUX_INTENTS.find((candidate) => candidate === field(answer, "intent"));
+    const draft = field(answer, "draft");
+    if (typeof speak === "string" && intent !== void 0) {
+      return { event: { kind: "aux-answered", intent }, payload: { answer: typeof draft === "string" ? { speak, draft } : { speak } } };
+    }
+  }
+  if (kind === "nothing-to-report") return { event: { kind: "nothing-to-report" }, payload: {} };
+  if (kind === "no-grant") return failed(NO_GRANT_LINE);
+  const model = field(answer, "model");
+  const reason = field(answer, "reason");
+  if (kind === "refused" && typeof reason === "string" && Object.hasOwn(REFUSALS, reason)) {
+    return failed(problem(REFUSALS[reason]?.(typeof model === "string" ? model : "") ?? reason));
+  }
+  const message = field(answer, "message");
+  if ((kind === "failed" || kind === "misconfigured") && typeof message === "string") return failed(problem(message));
+  if (typeof kind === "string" && Object.hasOwn(TRANSCRIPT_LINES, kind)) return failed(TRANSCRIPT_LINES[kind] ?? problem(kind));
+  return failed(problem("The machine's answer about the conversation was not understood"));
+}
+function scopeKey(scope) {
+  return JSON.stringify([scope.machineId, scope.sessionId]);
+}
+function composerScope(composer) {
+  const { machineId, sessionId } = composer;
+  return machineId === void 0 || sessionId === void 0 ? void 0 : { machineId, sessionId };
+}
+function excerpt(text) {
+  return text.length > MAX_STATUS_WORDS ? `${text.slice(0, MAX_STATUS_WORDS)}\u2026` : text;
+}
+function pageVisible() {
+  return typeof document === "undefined" || document.visibilityState === "visible";
+}
+function createConversation(context, deps) {
+  const { html, svg } = context;
+  let active;
+  const runs = /* @__PURE__ */ new Set();
+  const icons = {
+    talk: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0"></path><path d="M12 18v3"></path></svg>`,
+    stop: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`
+  };
+  function describeError(error) {
+    return context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error));
+  }
+  function agentRunning(scope) {
+    return runs.has(scopeKey(scope)) || deps.boardStreaming(scope) === true;
+  }
+  function language(c) {
+    const owner = [...c.turns].reverse().find((turn) => turn.role === "owner") ?? c.turns.at(-1);
+    return owner === void 0 ? deps.voiceLanguage() : speechLanguage(owner.text);
+  }
+  function runEndLine(c, outcome) {
+    const lang = language(c);
+    if (outcome === "failed") return runFailedSentence(lang);
+    return SPOKEN[lang].runEnded[outcome === "stopped" || outcome === "interrupted" ? outcome : "unknown"];
+  }
+  function step(c, event, payload = {}) {
+    if (active !== c) return;
+    const before = c.situation.state;
+    const { next, effect } = conversationStep({ ...c.situation, agentRunning: agentRunning(c.scope) }, event);
+    if (next === before && effect === "none") return;
+    c.note = void 0;
+    if (next !== "failed") c.failure = void 0;
+    c.situation = { ...c.situation, state: next, beforeListening: next === "listening" && before !== "listening" ? before : c.situation.beforeListening };
+    executors[effect](c, payload);
+    syncMic(c);
+    deps.redraw();
+  }
+  function stopSpeech(c) {
+    c.speechGeneration += 1;
+    c.speech = void 0;
+    if (deps.player.isReading(c.scope, CONVERSATION_SOURCE)) deps.player.voiceTapped();
+  }
+  function speak(c, text) {
+    c.speechGeneration += 1;
+    const generation = c.speechGeneration;
+    c.speech = text;
+    deps.player.read({
+      scope: c.scope,
+      source: CONVERSATION_SOURCE,
+      words: () => Promise.resolve({ kind: "speak", text }),
+      onEnd: (end) => {
+        if (active !== c || generation !== c.speechGeneration) return;
+        c.speech = void 0;
+        if (end.kind === "failed") step(c, { kind: "step-failed" }, { line: problem(end.line.text) });
+        else step(c, { kind: "playback-done" });
+      }
+    });
+  }
+  function addTurn(c, turn) {
+    c.turns.push(turn);
+  }
+  function failSoon(c, line) {
+    queueMicrotask(() => {
+      step(c, { kind: "step-failed" }, { line });
+    });
+  }
+  function askAux(c, operation, utterance) {
+    c.aux?.abort();
+    const call = context.callOperation;
+    if (call === void 0) {
+      failSoon(c, TRANSCRIPT_LINES["unsupported"] ?? NO_CWD_LINE);
+      return;
+    }
+    if (c.cwd === void 0) {
+      failSoon(c, NO_CWD_LINE);
+      return;
+    }
+    const controller = new AbortController();
+    c.aux = controller;
+    const input = {
+      sessionId: c.scope.sessionId,
+      cwd: c.cwd,
+      turns: c.turns.slice(c.sinceReply).map((turn) => ({ role: turn.role, text: turn.text })),
+      draft: c.composer.draft,
+      ...utterance === void 0 ? {} : { utterance }
+    };
+    call(operation, input).then((answer) => {
+      if (controller.signal.aborted) return;
+      c.aux = void 0;
+      const { event, payload } = answerEvent(answer);
+      step(c, event, payload);
+    }, (error) => {
+      if (controller.signal.aborted) return;
+      c.aux = void 0;
+      step(c, { kind: "step-failed" }, { line: problem(`Conversation failed: ${describeError(error)}`) });
+    });
+  }
+  function speakAnswer(c, payload) {
+    const words = payload.answer?.speak ?? "";
+    addTurn(c, { role: "voice", text: words });
+    speak(c, words);
+  }
+  function writeProposal(c, words) {
+    c.composer.replaceDraft(words);
+    c.lastWritten = words;
+    c.situation = { ...c.situation, proposal: "in-draft" };
+  }
+  const executors = {
+    brief: (c) => {
+      c.sinceReply = c.turns.length;
+      askAux(c, "conversation.brief", void 0);
+    },
+    "stop-playback": (c) => {
+      stopSpeech(c);
+    },
+    "speak-run-end": (c, payload) => {
+      speak(c, runEndLine(c, payload.outcome));
+    },
+    "speak-answer": speakAnswer,
+    "cancel-proposal": (c, payload) => {
+      c.proposal = void 0;
+      c.situation = { ...c.situation, proposal: "none" };
+      speakAnswer(c, payload);
+    },
+    propose: (c, payload) => {
+      const words = payload.answer?.draft ?? "";
+      const spoken = payload.answer?.speak ?? "";
+      const place = proposalPlacement(c.composer.draft, c.lastWritten);
+      c.proposal = words;
+      if (place === "in-draft") writeProposal(c, words);
+      else c.situation = { ...c.situation, proposal: "kept-out" };
+      addTurn(c, { role: "voice", text: spoken });
+      speak(c, place === "in-draft" ? spoken : `${spoken} ${SPOKEN[language(c)].draftKept}`);
+    },
+    listen: (c) => {
+      stopSpeech(c);
+      c.liveText = "";
+    },
+    "finish-listening": (c) => {
+      void c.listener?.toggle(deps.dictation.config());
+    },
+    "ask-aux": (c, payload) => {
+      const utterance = payload.utterance ?? "";
+      askAux(c, "conversation.turn", utterance);
+      addTurn(c, { role: "owner", text: utterance });
+    },
+    "write-kept-proposal": (c) => {
+      if (c.proposal !== void 0) writeProposal(c, c.proposal);
+    },
+    "proposal-sent": (c) => {
+      stopSpeech(c);
+      c.proposal = void 0;
+      c.situation = { ...c.situation, proposal: "none" };
+    },
+    "report-nothing": (c) => {
+      c.note = NOTHING_LINE;
+    },
+    pause: (c) => {
+      stopSpeech(c);
+      c.aux?.abort();
+    },
+    "say-resumed": (c) => {
+      c.note = RESUMED_LINE;
+    },
+    end: (c) => {
+      stopSpeech(c);
+      c.aux?.abort();
+      active = void 0;
+      closeMic(c);
+    },
+    "report-failure": (c, payload) => {
+      stopSpeech(c);
+      c.aux?.abort();
+      c.failure = payload.line ?? problem("Conversation stopped");
+    },
+    none: () => void 0
+  };
+  function syncMic(c) {
+    const wanted = active === c && micWanted(c.situation.state);
+    if (wanted && c.listener === void 0) openMic(c);
+    else if (!wanted && c.listener !== void 0) closeMic(c);
+  }
+  function closeMic(c) {
+    c.micGeneration += 1;
+    const listener = c.listener;
+    c.listener = void 0;
+    c.listenerState = { kind: "idle" };
+    listener?.cancel();
+  }
+  function openMic(c) {
+    c.micGeneration += 1;
+    const generation = c.micGeneration;
+    let heard = "";
+    const listener = deps.dictation.create({
+      onState: (state) => {
+        if (generation !== c.micGeneration) return;
+        c.listenerState = state;
+        if (state.kind === "idle") {
+          c.micGeneration += 1;
+          c.listener = void 0;
+          const words = heard.trim();
+          step(c, { kind: "utterance-final", heard: words !== "" }, { utterance: words });
+          return;
+        }
+        const line = dictationStatus(state);
+        if (line?.severity === "problem") {
+          closeMic(c);
+          step(c, { kind: "step-failed" }, { line: problem(`Could not hear you: ${line.text}`) });
+          return;
+        }
+        deps.redraw();
+      },
+      onTranscript: (text) => {
+        if (generation === c.micGeneration) heard = heard === "" ? text : `${heard} ${text}`;
+      },
+      onLiveTranscript: (text) => {
+        if (generation !== c.micGeneration) return;
+        heard = text;
+        c.liveText = text;
+        deps.redraw();
+      }
+    });
+    c.listener = listener;
+    void listener.toggle(deps.dictation.config());
+  }
+  function statusLine(c) {
+    if (c.note !== void 0) return c.note;
+    switch (c.situation.state) {
+      case "off":
+        return info("Conversation ended");
+      case "ready":
+        return info("Conversation: tap Talk to speak");
+      case "waiting-for-agent":
+        return info("Conversation: waiting for the agent's reply");
+      case "briefing":
+        return info("Conversation: summarising the reply\u2026");
+      case "speaking":
+        return info(`Speaking: ${excerpt(c.speech ?? "")}`);
+      case "listening":
+        return info(c.listenerState.kind === "transcribing" ? "Transcribing what you said\u2026" : `Listening\u2026 ${excerpt(c.liveText)}`.trimEnd());
+      case "thinking":
+        return info("Conversation: thinking\u2026");
+      case "confirming":
+        return c.situation.proposal === "kept-out" ? info("Your draft already has text: tap Voice to replace it with the proposal") : info("The draft is ready: edit it, tap Send to send it, or tap Talk to change it");
+      case "paused":
+        return info("Paused: the app went to the background");
+      case "failed":
+        return c.failure ?? problem("Conversation stopped");
+    }
+  }
+  function presentationOf(c) {
+    if (c.situation.state === "listening") return { title: "Done talking", icon: icons.talk, pressed: true };
+    if (c.speech !== void 0) return { title: "Stop speaking", icon: icons.stop, pressed: false };
+    if (c.situation.state === "confirming" && c.situation.proposal === "kept-out") return { title: "Replace the draft", icon: icons.talk, pressed: false };
+    return { title: "Talk", icon: icons.talk, pressed: false };
+  }
+  function openLog() {
+    const ui = context.ui;
+    const c = active;
+    if (ui === void 0 || c === void 0) return;
+    let handle;
+    const close = () => {
+      handle?.close();
+    };
+    handle = ui.showDialog({
+      label: "Voice conversation",
+      content: html`<div style="display:grid;gap:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+          <strong>Voice conversation</strong>
+          <button type="button" aria-label="Close" title="Close" style="display:inline-grid;place-items:center;min-width:44px;min-height:44px;border:0;background:none;color:inherit;cursor:pointer" @click=${close}>${ui.renderCloseIcon?.() ?? "Close"}</button>
+        </div>
+        <p style="margin:0;color:var(--pi-muted);font-size:0.9em">Kept in this page only, until the conversation ends.</p>
+        ${c.turns.length === 0 ? html`<p style="margin:0">Nothing said yet.</p>` : html`<ol style="margin:0;padding:0;list-style:none;display:grid;gap:8px">${c.turns.map((turn) => html`<li><strong>${turn.role === "owner" ? "You" : "Voice"}:</strong> ${turn.text}</li>`)}</ol>`}
+        <button type="button" style="min-height:44px;border:1px solid var(--pi-border);border-radius:8px;background:var(--pi-surface);color:var(--pi-text);font:inherit;cursor:pointer" @click=${() => {
+        close();
+        step(c, { kind: "stop" });
+      }}>End conversation</button>
+      </div>`
+    });
+  }
+  const onVisibilityChange = () => {
+    if (active !== void 0) step(active, { kind: pageVisible() ? "page-visible" : "page-hidden" });
+  };
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibilityChange);
+  function activeFor(scope) {
+    return active !== void 0 && sameScope(active.scope, scope) ? active : void 0;
+  }
+  return {
+    offered: () => context.callOperation !== void 0 && context.ui !== void 0 && context.sessions !== void 0 && deps.dictation.offered(),
+    isOn: (scope) => activeFor(scope) !== void 0,
+    start: (composer, scope, cwd) => {
+      deps.unlockSpeech();
+      if (active !== void 0) step(active, { kind: "stop" });
+      const c = {
+        scope,
+        cwd,
+        composer,
+        situation: { state: "off", beforeListening: "ready", proposal: "none", agentRunning: false },
+        turns: [],
+        sinceReply: 0,
+        proposal: void 0,
+        lastWritten: void 0,
+        failure: void 0,
+        note: void 0,
+        speech: void 0,
+        speechGeneration: 0,
+        listener: void 0,
+        listenerState: { kind: "idle" },
+        liveText: "",
+        micGeneration: 0,
+        aux: void 0
+      };
+      active = c;
+      step(c, { kind: "start" });
+    },
+    talk: (composer) => {
+      const c = activeFor(composerScope(composer));
+      if (c === void 0) return;
+      c.composer = composer;
+      deps.unlockSpeech();
+      step(c, { kind: "talk-tapped" });
+    },
+    noteComposer: (composer) => {
+      const c = activeFor(composerScope(composer));
+      if (c !== void 0 && composer.signal?.aborted !== true) c.composer = composer;
+    },
+    presentation: (scope) => {
+      const c = activeFor(scope);
+      return c === void 0 ? void 0 : presentationOf(c);
+    },
+    status: (scope) => {
+      const c = activeFor(scope);
+      return c === void 0 ? void 0 : statusLine(c);
+    },
+    runStarted: (scope) => {
+      runs.add(scopeKey(scope));
+      const c = activeFor(scope);
+      if (c !== void 0) step(c, { kind: "run-started" });
+    },
+    runEnded: (scope, outcome) => {
+      runs.delete(scopeKey(scope));
+      const c = activeFor(scope);
+      if (c !== void 0) step(c, { kind: "run-ended", outcome }, { outcome });
+    },
+    sessionLeft: (scope) => {
+      const c = activeFor(scope);
+      if (c !== void 0) step(c, { kind: "stop" });
+    },
+    action: {
+      id: "voice-conversation",
+      title: "Voice conversation",
+      description: "What was said in this page's voice conversation, and End conversation",
+      enabled: () => active !== void 0,
+      disabledReason: () => active === void 0 ? "Start a conversation from the Voice button first" : void 0,
+      run: () => {
+        openLog();
+      }
+    },
+    dispose: () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (active !== void 0) step(active, { kind: "stop" });
+    }
+  };
 }
 
 // src/lib/azureTextToSpeech.ts
@@ -1263,21 +1805,21 @@ var REPLY_NOTICES = {
   unreadable: { text: "This session's transcript cannot be read", severity: "problem" },
   unsupported: { text: "Reading the last reply needs a newer PI WEB on this machine", severity: "problem" }
 };
-var NO_CWD_LINE = { text: "Cannot read this reply here", severity: "problem" };
+var NO_CWD_LINE2 = { text: "Cannot read this reply here", severity: "problem" };
 var UNKNOWN_END_LINE = { text: "Could not tell how the run ended; tap Voice to hear the last reply", severity: "info" };
 function isReplyNoticeKind(kind) {
   return Object.hasOwn(REPLY_NOTICES, kind);
 }
-function field(value, key) {
+function field2(value, key) {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
 }
-function scopeKey(scope) {
+function scopeKey2(scope) {
   return JSON.stringify([scope.machineId, scope.sessionId]);
 }
 function factScope(session) {
   return { machineId: session.machineId, sessionId: session.sessionId };
 }
-function composerScope(composer) {
+function composerScope2(composer) {
   const { machineId, sessionId } = composer;
   return machineId === void 0 || sessionId === void 0 ? void 0 : { machineId, sessionId };
 }
@@ -1295,7 +1837,7 @@ function storeReadReplies(on) {
   } catch {
   }
 }
-function pageVisible() {
+function pageVisible2() {
   return typeof document === "undefined" || document.visibilityState === "visible";
 }
 var ROW_STYLE = "display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:44px;box-sizing:border-box;padding:0 12px;border:1px solid var(--pi-border);border-radius:8px;background:var(--pi-surface);color:var(--pi-text);font:inherit;text-align:left;cursor:pointer";
@@ -1326,24 +1868,36 @@ function createReadAloud(context, deps) {
     },
     describeError: (error) => context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error))
   });
+  const conversation = createConversation(context, {
+    player,
+    unlockSpeech: () => {
+      engine()?.unlock();
+    },
+    voiceLanguage: () => deps.settings().voice.startsWith("zh") ? "zh" : "en",
+    dictation: deps.dictation,
+    boardStreaming: (scope) => context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.streaming,
+    redraw: () => {
+      redrawComposer?.();
+    }
+  });
   function rememberCwd(scope, cwd) {
-    if (cwd !== void 0 && cwd !== "") cwds.set(scopeKey(scope), cwd);
+    if (cwd !== void 0 && cwd !== "") cwds.set(scopeKey2(scope), cwd);
   }
   function cwdOf(scope) {
-    return cwds.get(scopeKey(scope)) ?? context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.cwd;
+    return cwds.get(scopeKey2(scope)) ?? context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.cwd;
   }
   function learnComposer(composer2) {
     redrawComposer = composer2.requestUpdate;
     ownMachineId ??= composer2.machineId;
-    const scope = composerScope(composer2);
+    const scope = composerScope2(composer2);
     if (scope !== void 0 && composer2.signal?.aborted !== true) onScreen = scope;
   }
   async function latestReplyWords(scope, cwd) {
-    if (cwd === void 0) return { kind: "notice", line: NO_CWD_LINE };
+    if (cwd === void 0) return { kind: "notice", line: NO_CWD_LINE2 };
     if (context.callOperation === void 0) return { kind: "notice", line: REPLY_NOTICES.unsupported };
     const answer = await context.callOperation("reply.latest", { sessionId: scope.sessionId, cwd });
-    const kind = field(answer, "kind");
-    const text = field(answer, "text");
+    const kind = field2(answer, "kind");
+    const text = field2(answer, "text");
     if (kind === "reply" && typeof text === "string") return { kind: "speak", text };
     if (typeof kind === "string" && isReplyNoticeKind(kind)) return { kind: "notice", line: REPLY_NOTICES[kind] };
     throw new Error("the machine's answer about the last reply was not understood");
@@ -1365,19 +1919,22 @@ function createReadAloud(context, deps) {
   function onRunEnded(fact) {
     const scope = factScope(fact.session);
     rememberCwd(scope, fact.session.cwd);
-    if (scope.machineId !== ownMachineId || !sameScope(onScreen, scope)) return;
-    if (fact.outcome === "stopped") player.runStopped(scope);
-    const reading = runEndReading({ outcome: fact.outcome, askedBy: fact.askedBy, readReplies: readRepliesOn(), pageVisible: pageVisible() });
+    const onScreenHere = scope.machineId === ownMachineId && sameScope(onScreen, scope);
+    if (onScreenHere && fact.outcome === "stopped") player.runStopped(scope);
+    conversation.runEnded(scope, fact.outcome);
+    if (!onScreenHere || conversation.isOn(scope)) return;
+    const reading = runEndReading({ outcome: fact.outcome, askedBy: fact.askedBy, readReplies: readRepliesOn(), pageVisible: pageVisible2() });
     runEndExecutors[reading](scope, fact.session.cwd);
   }
   const onVisibilityChange = () => {
-    if (!pageVisible()) player.pageHidden();
+    if (!pageVisible2()) player.pageHidden();
   };
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibilityChange);
   const unsubscribers = [
     context.sessions?.onDidStartRun((fact) => {
       rememberCwd(factScope(fact.session), fact.session.cwd);
       player.runStarted(factScope(fact.session));
+      conversation.runStarted(factScope(fact.session));
     }),
     context.sessions?.onDidEndRun(onRunEnded),
     context.on?.("session-selected", (event) => {
@@ -1386,6 +1943,7 @@ function createReadAloud(context, deps) {
     context.on?.("session-left", (event) => {
       if (sameScope(onScreen, event)) onScreen = void 0;
       player.sessionLeft(event);
+      conversation.sessionLeft(event);
     })
   ];
   const icons = {
@@ -1409,7 +1967,7 @@ function createReadAloud(context, deps) {
     }
     redrawComposer?.();
   }
-  function openDialog(scope) {
+  function openDialog(composerContext, scope) {
     const ui = context.ui;
     if (ui === void 0) return;
     let handle;
@@ -1435,6 +1993,11 @@ function createReadAloud(context, deps) {
         close();
         readLastReply(scope, cwd);
       }}>Read the last reply</button>`}
+        ${scope === void 0 || !conversation.offered() ? null : html`<button type="button" style=${ROW_STYLE} @click=${() => {
+        close();
+        conversation.start(composerContext, scope, cwd);
+      }}>Start conversation</button>
+            <p style=${NOTE_STYLE}>A model reports each reply and talks it over with you; what you agree on becomes the draft, and you send it.</p>`}
       </div>`
     });
   }
@@ -1445,23 +2008,33 @@ function createReadAloud(context, deps) {
     icon: icons.speaker,
     available: (composerContext) => {
       learnComposer(composerContext);
+      conversation.noteComposer(composerContext);
       return context.ui !== void 0 && engine() !== void 0;
     },
     enabled: (composerContext) => composerContext.sessionId !== void 0,
     presentation: (composerContext) => {
-      const reading = player.isReading(composerScope(composerContext));
+      const scope = composerScope2(composerContext);
+      if (conversation.isOn(scope)) return conversation.presentation(scope);
+      const reading = player.isReading(scope);
       if (context.sessions === void 0) return reading ? { title: "Stop reading", icon: icons.stop } : void 0;
       const pressed = readRepliesOn();
       if (reading) return { title: "Stop reading", icon: icons.stop, pressed };
       return pressed ? { title: "Voice: reading replies aloud", pressed } : { pressed };
     },
-    status: (composerContext) => player.status(composerScope(composerContext)),
+    status: (composerContext) => {
+      const scope = composerScope2(composerContext);
+      return conversation.status(scope) ?? player.status(scope);
+    },
     run: (composerContext) => {
+      const scope = composerScope2(composerContext);
+      if (conversation.isOn(scope)) {
+        conversation.talk(composerContext);
+        return;
+      }
       engine()?.unlock();
-      const scope = composerScope(composerContext);
       const wasReading = player.isReading(scope);
       player.voiceTapped();
-      if (!wasReading) openDialog(scope);
+      if (!wasReading) openDialog(composerContext, scope);
     }
   };
   function rowScope(row) {
@@ -1494,35 +2067,18 @@ function createReadAloud(context, deps) {
   return {
     composer,
     messageAction,
+    actions: [conversation.action],
     micOpened: () => {
       player.micOpened();
     },
     dispose: () => {
       for (const unsubscribe of unsubscribers) unsubscribe?.();
+      conversation.dispose();
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
       player.dispose();
       audio?.pause();
     }
   };
-}
-
-// src/composerVoice.ts
-function dictationOffered(config) {
-  return chooseDictationRoute(config).kind !== "unconfigured";
-}
-function dictationLabel(state, config) {
-  return voiceCaptureLabel(state, { streaming: chooseDictationRoute(config).kind === "live" });
-}
-function dictationEnabled(state, context) {
-  return context.sessionId !== void 0 && state.kind !== "transcribing";
-}
-function dictationStatus(state) {
-  if (state.kind === "idle") return void 0;
-  if (state.kind === "error") return { text: state.message, severity: "problem" };
-  if (state.kind === "unavailable") return { text: state.reason, severity: "problem" };
-  if (state.kind === "denied") return { text: "Microphone permission refused", severity: "problem" };
-  if (state.kind === "transcribing") return { text: "Transcribing\u2026", severity: "info" };
-  return { text: "Listening\u2026", severity: "info" };
 }
 
 // src/pi-web-plugin.ts
@@ -1545,7 +2101,25 @@ var plugin = {
       readAloudSettings = parseReadAloudSettings(event.settings);
     });
     const requestToken = speechTokenRequester(context.callOperation ?? (() => Promise.reject(new Error("This host does not offer plugin requests."))));
-    const readAloud = createReadAloud(context, { settings: () => readAloudSettings, requestToken });
+    function createController(callbacks) {
+      return new VoiceController({
+        recorder: createBrowserVoiceRecorder(),
+        requestToken,
+        createLiveDictation: (onText, onError) => new LiveDictation({
+          requestToken,
+          openSocket: (url) => new WebSocket(url),
+          captureAudio: captureMicrophoneSamples,
+          onText,
+          onError,
+          newRequestId: () => crypto.randomUUID().replaceAll("-", "")
+        })
+      }, callbacks);
+    }
+    const readAloud = createReadAloud(context, {
+      settings: () => readAloudSettings,
+      requestToken,
+      dictation: { offered: () => dictationOffered(config), config: () => config, create: createController }
+    });
     function startRun(composer) {
       const previous = runOf(composer);
       if (previous !== void 0) runs.delete(previous);
@@ -1553,36 +2127,22 @@ var plugin = {
       const run = {
         composer,
         state: { kind: "idle" },
-        controller: new VoiceController(
-          {
-            recorder: createBrowserVoiceRecorder(),
-            requestToken,
-            createLiveDictation: (onText, onError) => new LiveDictation({
-              requestToken,
-              openSocket: (url) => new WebSocket(url),
-              captureAudio: captureMicrophoneSamples,
-              onText,
-              onError,
-              newRequestId: () => crypto.randomUUID().replaceAll("-", "")
-            })
+        controller: createController({
+          onState: (next) => {
+            run.state = next;
+            if (next.kind !== "listening") dictationBase = void 0;
+            if (next.kind === "idle") runs.delete(run);
+            composer.requestUpdate();
           },
-          {
-            onState: (next) => {
-              run.state = next;
-              if (next.kind !== "listening") dictationBase = void 0;
-              if (next.kind === "idle") runs.delete(run);
-              composer.requestUpdate();
-            },
-            onTranscript: (text) => {
-              dictationBase = void 0;
-              composer.insertText(text);
-            },
-            onLiveTranscript: (text) => {
-              dictationBase ??= composer.draft;
-              composer.replaceDraft(draftWithDictation(dictationBase, text));
-            }
+          onTranscript: (text) => {
+            dictationBase = void 0;
+            composer.insertText(text);
+          },
+          onLiveTranscript: (text) => {
+            dictationBase ??= composer.draft;
+            composer.replaceDraft(draftWithDictation(dictationBase, text));
           }
-        )
+        })
       };
       composer.signal?.addEventListener("abort", () => {
         void run.controller.stop();
@@ -1613,7 +2173,8 @@ var plugin = {
             await runFor(composer).controller.toggle(config);
           }
         }, readAloud.composer],
-        messageActions: [readAloud.messageAction]
+        messageActions: [readAloud.messageAction],
+        actions: readAloud.actions
       },
       dispose: () => {
         unsubscribe?.();

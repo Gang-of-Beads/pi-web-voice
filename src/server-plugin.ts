@@ -1,6 +1,8 @@
 import type { JsonValue, PiWebServerPlugin, ServerPluginHealth } from "@gang-of-beads/pi-web-plugin-api/server-plugin-api";
 import { createAzureSpeechTokenService, resolveAzureSpeechKey, type AzureSpeechKeySource } from "./server/azureSpeechToken.js";
 import { parseLatestReplyInput, readLatestReply } from "./server/latestReply.js";
+import { answerConversation, conversationAnswerJson, parseConversationRequest } from "./server/conversation.js";
+import { parseConversationSettings, type ConversationSettings } from "./voiceSettings.js";
 
 /**
  * Voice's server half.
@@ -18,6 +20,10 @@ import { parseLatestReplyInput, readLatestReply } from "./server/latestReply.js"
  * Reading a reply aloud starts here too: `reply.latest` finds the last reply's
  * words in this machine's transcript, so the page asks for words, not for a
  * transcript to search.
+ *
+ * Conversation mode's `conversation.brief` and `conversation.turn` ask the
+ * model the owner granted Voice (`plugins.voice.models`) through the host's
+ * model port; the page never sees a key or a transcript.
  */
 
 const PRIVATE_KEY_PATH = "plugins.voice.serverSettings.azureSpeech.key";
@@ -46,21 +52,39 @@ const KEY_SOURCE_HEALTH: Readonly<Record<AzureSpeechKeySource["kind"], ServerPlu
   },
 };
 
+const NO_GRANT_MESSAGE = "Conversation needs a model granted to Voice in config (plugins.voice.models).";
+
+/** A problem with conversation mode's setup, worth a degraded card: a bad block, or a block with no model to call. */
+function conversationProblem(settings: ConversationSettings, hasModels: boolean): string | undefined {
+  if (settings.kind === "invalid") return settings.message;
+  return settings.configured && !hasModels ? NO_GRANT_MESSAGE : undefined;
+}
+
+function withConversationProblem(health: ServerPluginHealth, problem: string | undefined): ServerPluginHealth {
+  if (problem === undefined) return health;
+  return { status: "degraded", message: health.message === undefined ? problem : `${health.message} ${problem}` };
+}
+
 const plugin: PiWebServerPlugin = {
   apiVersion: 1,
   name: "Voice",
   activate: (context) => {
     const service = createAzureSpeechTokenService();
     const source = resolveAzureSpeechKey(context.settings, context.serverSettings);
-    const health = KEY_SOURCE_HEALTH[source.kind];
+    const conversationSettings = parseConversationSettings(context.settings);
+    const conversationDeps = { transcripts: context.ports?.sessionTranscripts, models: context.ports?.models, settings: conversationSettings };
+    const keyHealth = KEY_SOURCE_HEALTH[source.kind];
+    const health = withConversationProblem(keyHealth, conversationProblem(conversationSettings, conversationDeps.models !== undefined));
     return {
       operations: {
         "speech.token": async (): Promise<JsonValue> => {
-          if (!("config" in source)) return { configured: false, reason: health.message ?? "Azure Speech is not configured on this machine." };
+          if (!("config" in source)) return { configured: false, reason: keyHealth.message ?? "Azure Speech is not configured on this machine." };
           const token = await service.issue(source.config);
           return { configured: true, token, region: source.config.region, expiresInSeconds: 540 };
         },
         "reply.latest": async (input): Promise<JsonValue> => ({ ...await readLatestReply(context.ports?.sessionTranscripts, parseLatestReplyInput(input)) }),
+        "conversation.brief": async (input, { signal }): Promise<JsonValue> => conversationAnswerJson(await answerConversation(conversationDeps, parseConversationRequest(input, "brief"), signal)),
+        "conversation.turn": async (input, { signal }): Promise<JsonValue> => conversationAnswerJson(await answerConversation(conversationDeps, parseConversationRequest(input, "turn"), signal)),
       },
       health: () => health,
     };

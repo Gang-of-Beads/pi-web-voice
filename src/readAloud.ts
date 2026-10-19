@@ -1,4 +1,5 @@
-import type { ComposerContribution, ComposerRuntimeContext, ComposerStatusLine, MessageActionContribution, MessageActionRow, PluginActivationContext, PluginDialogHandle, SessionFactScope, SessionRunEndedFact } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
+import type { ComposerContribution, ComposerRuntimeContext, ComposerStatusLine, MessageActionContribution, MessageActionRow, PluginAction, PluginActivationContext, PluginDialogHandle, SessionFactScope, SessionRunEndedFact } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
+import { createConversation, type ConversationDeps } from "./conversation.js";
 import { ReadAloudPlayer, sameScope, type ReadingSource, type ReadingWords, type SpeechEngine, type SpeechScope } from "./lib/readAloudPlayer.js";
 import { runEndReading, type RunEndReading } from "./lib/playbackStep.js";
 import { runFailedSentence } from "./lib/speakableText.js";
@@ -17,6 +18,10 @@ import type { ReadAloudSettings } from "./voiceSettings.js";
  * whose composer and message rows the host draws is the one that answers.
  * "Read replies aloud" is this device's choice, kept in this browser, off
  * until the reader turns it on.
+ *
+ * The dialog also starts conversation mode (conversation.ts): while it is on
+ * for the session on screen, the Voice control is Talk, and a run that ends
+ * is reported by the auxiliary model instead of read.
  */
 
 const READ_REPLIES_KEY = "pi-web-voice.read-replies";
@@ -24,6 +29,8 @@ const READ_REPLIES_KEY = "pi-web-voice.read-replies";
 export interface ReadAloud {
   readonly composer: ComposerContribution;
   readonly messageAction: MessageActionContribution;
+  /** "Voice conversation": the conversation's log and End conversation. */
+  readonly actions: PluginAction[];
   /** The microphone is opening (Dictate): speech stops so it does not dictate itself. */
   micOpened(): void;
   dispose(): void;
@@ -89,6 +96,7 @@ const NOTE_STYLE = "margin:0;color:var(--pi-muted);font-size:0.9em";
 export function createReadAloud(context: PluginActivationContext, deps: {
   readonly settings: () => ReadAloudSettings;
   readonly requestToken: () => Promise<SpeechCredential>;
+  readonly dictation: ConversationDeps["dictation"];
 }): ReadAloud {
   const { html, svg } = context;
   let ownMachineId: string | undefined;
@@ -115,6 +123,15 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     maxChars: () => deps.settings().maxChars,
     onChange: () => { redrawComposer?.(); },
     describeError: (error) => context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error)),
+  });
+
+  const conversation = createConversation(context, {
+    player,
+    unlockSpeech: () => { engine()?.unlock(); },
+    voiceLanguage: () => (deps.settings().voice.startsWith("zh") ? "zh" : "en"),
+    dictation: deps.dictation,
+    boardStreaming: (scope) => context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.streaming,
+    redraw: () => { redrawComposer?.(); },
   });
 
   function rememberCwd(scope: SpeechScope, cwd: string | undefined): void {
@@ -162,8 +179,10 @@ export function createReadAloud(context: PluginActivationContext, deps: {
   function onRunEnded(fact: SessionRunEndedFact): void {
     const scope = factScope(fact.session);
     rememberCwd(scope, fact.session.cwd);
-    if (scope.machineId !== ownMachineId || !sameScope(onScreen, scope)) return;
-    if (fact.outcome === "stopped") player.runStopped(scope);
+    const onScreenHere = scope.machineId === ownMachineId && sameScope(onScreen, scope);
+    if (onScreenHere && fact.outcome === "stopped") player.runStopped(scope);
+    conversation.runEnded(scope, fact.outcome);
+    if (!onScreenHere || conversation.isOn(scope)) return;
     const reading = runEndReading({ outcome: fact.outcome, askedBy: fact.askedBy, readReplies: readRepliesOn(), pageVisible: pageVisible() });
     runEndExecutors[reading](scope, fact.session.cwd);
   }
@@ -177,6 +196,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     context.sessions?.onDidStartRun((fact) => {
       rememberCwd(factScope(fact.session), fact.session.cwd);
       player.runStarted(factScope(fact.session));
+      conversation.runStarted(factScope(fact.session));
     }),
     context.sessions?.onDidEndRun(onRunEnded),
     context.on?.("session-selected", (event) => {
@@ -185,6 +205,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     context.on?.("session-left", (event) => {
       if (sameScope(onScreen, event)) onScreen = undefined;
       player.sessionLeft(event);
+      conversation.sessionLeft(event);
     }),
   ];
 
@@ -212,7 +233,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     redrawComposer?.();
   }
 
-  function openDialog(scope: SpeechScope | undefined): void {
+  function openDialog(composerContext: ComposerRuntimeContext, scope: SpeechScope | undefined): void {
     const ui = context.ui;
     if (ui === undefined) return;
     let handle: PluginDialogHandle | undefined;
@@ -237,6 +258,10 @@ export function createReadAloud(context: PluginActivationContext, deps: {
         ${scope === undefined
           ? null
           : html`<button type="button" style=${ROW_STYLE} @click=${() => { close(); readLastReply(scope, cwd); }}>Read the last reply</button>`}
+        ${scope === undefined || !conversation.offered()
+          ? null
+          : html`<button type="button" style=${ROW_STYLE} @click=${() => { close(); conversation.start(composerContext, scope, cwd); }}>Start conversation</button>
+            <p style=${NOTE_STYLE}>A model reports each reply and talks it over with you; what you agree on becomes the draft, and you send it.</p>`}
       </div>`,
     });
   }
@@ -248,23 +273,33 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     icon: icons.speaker,
     available: (composerContext) => {
       learnComposer(composerContext);
+      conversation.noteComposer(composerContext);
       return context.ui !== undefined && engine() !== undefined;
     },
     enabled: (composerContext) => composerContext.sessionId !== undefined,
     presentation: (composerContext) => {
-      const reading = player.isReading(composerScope(composerContext));
+      const scope = composerScope(composerContext);
+      if (conversation.isOn(scope)) return conversation.presentation(scope);
+      const reading = player.isReading(scope);
       if (context.sessions === undefined) return reading ? { title: "Stop reading", icon: icons.stop } : undefined;
       const pressed = readRepliesOn();
       if (reading) return { title: "Stop reading", icon: icons.stop, pressed };
       return pressed ? { title: "Voice: reading replies aloud", pressed } : { pressed };
     },
-    status: (composerContext) => player.status(composerScope(composerContext)),
-    run: (composerContext) => {
-      engine()?.unlock();
+    status: (composerContext) => {
       const scope = composerScope(composerContext);
+      return conversation.status(scope) ?? player.status(scope);
+    },
+    run: (composerContext) => {
+      const scope = composerScope(composerContext);
+      if (conversation.isOn(scope)) {
+        conversation.talk(composerContext);
+        return;
+      }
+      engine()?.unlock();
       const wasReading = player.isReading(scope);
       player.voiceTapped();
-      if (!wasReading) openDialog(scope);
+      if (!wasReading) openDialog(composerContext, scope);
     },
   };
 
@@ -303,9 +338,11 @@ export function createReadAloud(context: PluginActivationContext, deps: {
   return {
     composer,
     messageAction,
+    actions: [conversation.action],
     micOpened: () => { player.micOpened(); },
     dispose: () => {
       for (const unsubscribe of unsubscribers) unsubscribe?.();
+      conversation.dispose();
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
       player.dispose();
       audio?.pause();

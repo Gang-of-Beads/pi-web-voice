@@ -1,0 +1,545 @@
+import type { ComposerRuntimeContext, ComposerStatusLine, ContributionPresentation, PluginAction, PluginActivationContext, PluginDialogHandle, SessionRunOutcome } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
+import { conversationStep, micWanted, proposalPlacement, type AuxIntent, type ConversationEffect, type ConversationEvent, type ConversationSituation } from "./lib/conversationStep.js";
+import { sameScope, type ReadAloudPlayer, type ReadingSource, type SpeechScope } from "./lib/readAloudPlayer.js";
+import { runFailedSentence, speechLanguage, type SpeechLanguage } from "./lib/speakableText.js";
+import type { VoiceController, VoiceControllerCallbacks } from "./lib/voiceController.js";
+import type { VoiceCaptureState } from "./lib/voiceCapture.js";
+import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
+import { dictationStatus } from "./composerVoice.js";
+import type { ConversationTurn } from "./server/conversation.js";
+
+/**
+ * Conversation mode, the page half: the auxiliary model reports the reply
+ * that ended, the reader talks back with Talk (the Voice control), and an
+ * instruction they agree on becomes the composer draft, visible and editable,
+ * which the reader sends with Send. The model only proposes; nothing here
+ * sends.
+ *
+ * One conversation per page, for the session on screen. Its turns live only in
+ * this page while the mode is on: leaving the session or ending the mode drops
+ * them. Every event goes through `conversationStep`; each effect has one
+ * executor here.
+ */
+
+export interface Conversation {
+  /** Whether the Voice dialog offers "Start conversation" on this page. */
+  offered(): boolean;
+  isOn(scope: SpeechScope | undefined): boolean;
+  start(composer: ComposerRuntimeContext, scope: SpeechScope, cwd: string | undefined): void;
+  /** The Voice control while the mode is on. */
+  talk(composer: ComposerRuntimeContext): void;
+  /** Keep the newest composer context for the conversation's session (its draft, its write paths). */
+  noteComposer(composer: ComposerRuntimeContext): void;
+  presentation(scope: SpeechScope | undefined): ContributionPresentation | undefined;
+  status(scope: SpeechScope | undefined): ComposerStatusLine | undefined;
+  runStarted(scope: SpeechScope): void;
+  runEnded(scope: SpeechScope, outcome: SessionRunOutcome): void;
+  sessionLeft(scope: SpeechScope): void;
+  readonly action: PluginAction;
+  dispose(): void;
+}
+
+export interface ConversationDeps {
+  readonly player: ReadAloudPlayer;
+  /** Inside the reader's tap: let speech start on a phone. */
+  readonly unlockSpeech: () => void;
+  /** The configured voice's language, for fixed lines before anyone has spoken. */
+  readonly voiceLanguage: () => SpeechLanguage;
+  readonly dictation: {
+    readonly offered: () => boolean;
+    readonly config: () => PiWebSpeechToTextConfig | undefined;
+    readonly create: (callbacks: VoiceControllerCallbacks) => VoiceController;
+  };
+  /** Whether a run of this session is going by the fleet board, when the page has heard; undefined when not known. */
+  readonly boardStreaming: (scope: SpeechScope) => boolean | undefined;
+  readonly redraw: () => void;
+}
+
+interface ActiveConversation {
+  readonly scope: SpeechScope;
+  readonly cwd: string | undefined;
+  composer: ComposerRuntimeContext;
+  situation: ConversationSituation;
+  /** Every turn while the mode is on, for the log. */
+  readonly turns: ConversationTurn[];
+  /** Where the turns since the last reply begin: those go to the model. */
+  sinceReply: number;
+  /** The open proposal's words. */
+  proposal: string | undefined;
+  /** The last proposal written into the draft, for the draft rule. */
+  lastWritten: string | undefined;
+  failure: ComposerStatusLine | undefined;
+  /** A one-step status note ("Resumed; tap Talk"). */
+  note: ComposerStatusLine | undefined;
+  speech: string | undefined;
+  speechGeneration: number;
+  listener: VoiceController | undefined;
+  listenerState: VoiceCaptureState;
+  liveText: string;
+  micGeneration: number;
+  aux: AbortController | undefined;
+}
+
+interface StepPayload {
+  readonly answer?: { readonly speak: string; readonly draft?: string };
+  readonly outcome?: SessionRunOutcome;
+  readonly utterance?: string;
+  readonly line?: ComposerStatusLine;
+}
+
+const CONVERSATION_SOURCE: ReadingSource = { kind: "conversation" };
+const MAX_STATUS_WORDS = 60;
+
+/** Lines Voice says itself, without the model. */
+const SPOKEN: Readonly<Record<SpeechLanguage, {
+  runEnded: Readonly<Record<"stopped" | "interrupted" | "unknown", string>>;
+  draftKept: string;
+}>> = {
+  zh: {
+    runEnded: { stopped: "这次运行被停止了。", interrupted: "这次运行被打断了。", unknown: "不知道这次运行是怎么结束的。" },
+    draftKept: "你的草稿里已有内容，点 Voice 替换。",
+  },
+  en: {
+    runEnded: { stopped: "The run was stopped.", interrupted: "The run was interrupted.", unknown: "Could not tell how the run ended." },
+    draftKept: "Your draft already has text; tap Voice to replace it.",
+  },
+};
+
+function problem(text: string): ComposerStatusLine {
+  return { text, severity: "problem" };
+}
+
+function info(text: string): ComposerStatusLine {
+  return { text, severity: "info" };
+}
+
+const NO_GRANT_LINE = problem("Conversation needs a model granted to Voice in config");
+const NO_CWD_LINE = problem("Cannot read this session's reply here");
+const NOTHING_LINE = info("No reply to report yet; tap Talk to speak");
+const RESUMED_LINE = info("Resumed; tap Talk");
+
+const REFUSALS: Readonly<Record<string, (model: string) => string>> = {
+  "not-granted": (model) => `The model ${model} is not granted to Voice in config`,
+  "unknown-model": (model) => `This machine does not know the model ${model}`,
+  "no-auth": (model) => `The model ${model} has no login or key on this machine`,
+  "not-ready": () => "This machine is still starting; try again",
+  busy: () => "The model is busy with another Voice request; try again",
+};
+
+const TRANSCRIPT_LINES: Readonly<Record<string, ComposerStatusLine>> = {
+  "not-ready": problem("This machine is still starting; try again"),
+  unreadable: problem("This session's transcript cannot be read"),
+  unsupported: problem("Conversation needs a newer PI WEB on this machine"),
+};
+
+const AUX_INTENTS: readonly AuxIntent[] = ["report", "answer", "propose", "revise", "cancel"];
+
+function field(value: unknown, key: string): unknown {
+  return typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined;
+}
+
+/** The server half's answer (server/conversation.ts `ConversationAnswer`), read defensively, as the event it is. */
+function answerEvent(answer: unknown): { readonly event: ConversationEvent; readonly payload: StepPayload } {
+  const kind = field(answer, "kind");
+  const failed = (line: ComposerStatusLine) => ({ event: { kind: "step-failed" } satisfies ConversationEvent, payload: { line } });
+  if (kind === "answered") {
+    const speak = field(answer, "speak");
+    const intent = AUX_INTENTS.find((candidate) => candidate === field(answer, "intent"));
+    const draft = field(answer, "draft");
+    if (typeof speak === "string" && intent !== undefined) {
+      return { event: { kind: "aux-answered", intent }, payload: { answer: typeof draft === "string" ? { speak, draft } : { speak } } };
+    }
+  }
+  if (kind === "nothing-to-report") return { event: { kind: "nothing-to-report" }, payload: {} };
+  if (kind === "no-grant") return failed(NO_GRANT_LINE);
+  const model = field(answer, "model");
+  const reason = field(answer, "reason");
+  if (kind === "refused" && typeof reason === "string" && Object.hasOwn(REFUSALS, reason)) {
+    return failed(problem(REFUSALS[reason]?.(typeof model === "string" ? model : "") ?? reason));
+  }
+  const message = field(answer, "message");
+  if ((kind === "failed" || kind === "misconfigured") && typeof message === "string") return failed(problem(message));
+  if (typeof kind === "string" && Object.hasOwn(TRANSCRIPT_LINES, kind)) return failed(TRANSCRIPT_LINES[kind] ?? problem(kind));
+  return failed(problem("The machine's answer about the conversation was not understood"));
+}
+
+function scopeKey(scope: SpeechScope): string {
+  return JSON.stringify([scope.machineId, scope.sessionId]);
+}
+
+function composerScope(composer: Pick<ComposerRuntimeContext, "machineId" | "sessionId">): SpeechScope | undefined {
+  const { machineId, sessionId } = composer;
+  return machineId === undefined || sessionId === undefined ? undefined : { machineId, sessionId };
+}
+
+function excerpt(text: string): string {
+  return text.length > MAX_STATUS_WORDS ? `${text.slice(0, MAX_STATUS_WORDS)}…` : text;
+}
+
+function pageVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState === "visible";
+}
+
+export function createConversation(context: PluginActivationContext, deps: ConversationDeps): Conversation {
+  const { html, svg } = context;
+  let active: ActiveConversation | undefined;
+  const runs = new Set<string>();
+
+  const icons = {
+    talk: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0"></path><path d="M12 18v3"></path></svg>`,
+    stop: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`,
+  };
+
+  function describeError(error: unknown): string {
+    return context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error));
+  }
+
+  function agentRunning(scope: SpeechScope): boolean {
+    return runs.has(scopeKey(scope)) || deps.boardStreaming(scope) === true;
+  }
+
+  /** The reader's last spoken language, else the model's, else the voice's. */
+  function language(c: ActiveConversation): SpeechLanguage {
+    const owner = [...c.turns].reverse().find((turn) => turn.role === "owner") ?? c.turns.at(-1);
+    return owner === undefined ? deps.voiceLanguage() : speechLanguage(owner.text);
+  }
+
+  function runEndLine(c: ActiveConversation, outcome: SessionRunOutcome | undefined): string {
+    const lang = language(c);
+    if (outcome === "failed") return runFailedSentence(lang);
+    return SPOKEN[lang].runEnded[outcome === "stopped" || outcome === "interrupted" ? outcome : "unknown"];
+  }
+
+  function step(c: ActiveConversation, event: ConversationEvent, payload: StepPayload = {}): void {
+    if (active !== c) return;
+    const before = c.situation.state;
+    const { next, effect } = conversationStep({ ...c.situation, agentRunning: agentRunning(c.scope) }, event);
+    if (next === before && effect === "none") return;
+    c.note = undefined;
+    if (next !== "failed") c.failure = undefined;
+    c.situation = { ...c.situation, state: next, beforeListening: next === "listening" && before !== "listening" ? before : c.situation.beforeListening };
+    executors[effect](c, payload);
+    syncMic(c);
+    deps.redraw();
+  }
+
+  function stopSpeech(c: ActiveConversation): void {
+    c.speechGeneration += 1;
+    c.speech = undefined;
+    if (deps.player.isReading(c.scope, CONVERSATION_SOURCE)) deps.player.voiceTapped();
+  }
+
+  function speak(c: ActiveConversation, text: string): void {
+    c.speechGeneration += 1;
+    const generation = c.speechGeneration;
+    c.speech = text;
+    deps.player.read({
+      scope: c.scope,
+      source: CONVERSATION_SOURCE,
+      words: () => Promise.resolve({ kind: "speak", text }),
+      onEnd: (end) => {
+        if (active !== c || generation !== c.speechGeneration) return;
+        c.speech = undefined;
+        if (end.kind === "failed") step(c, { kind: "step-failed" }, { line: problem(end.line.text) });
+        else step(c, { kind: "playback-done" });
+      },
+    });
+  }
+
+  function addTurn(c: ActiveConversation, turn: ConversationTurn): void {
+    c.turns.push(turn);
+  }
+
+  function failSoon(c: ActiveConversation, line: ComposerStatusLine): void {
+    queueMicrotask(() => { step(c, { kind: "step-failed" }, { line }); });
+  }
+
+  function askAux(c: ActiveConversation, operation: "conversation.brief" | "conversation.turn", utterance: string | undefined): void {
+    c.aux?.abort();
+    const call = context.callOperation;
+    if (call === undefined) {
+      failSoon(c, TRANSCRIPT_LINES["unsupported"] ?? NO_CWD_LINE);
+      return;
+    }
+    if (c.cwd === undefined) {
+      failSoon(c, NO_CWD_LINE);
+      return;
+    }
+    const controller = new AbortController();
+    c.aux = controller;
+    const input = {
+      sessionId: c.scope.sessionId,
+      cwd: c.cwd,
+      turns: c.turns.slice(c.sinceReply).map((turn) => ({ role: turn.role, text: turn.text })),
+      draft: c.composer.draft,
+      ...(utterance === undefined ? {} : { utterance }),
+    };
+    call(operation, input).then((answer) => {
+      if (controller.signal.aborted) return;
+      c.aux = undefined;
+      const { event, payload } = answerEvent(answer);
+      step(c, event, payload);
+    }, (error: unknown) => {
+      if (controller.signal.aborted) return;
+      c.aux = undefined;
+      step(c, { kind: "step-failed" }, { line: problem(`Conversation failed: ${describeError(error)}`) });
+    });
+  }
+
+  function speakAnswer(c: ActiveConversation, payload: StepPayload): void {
+    const words = payload.answer?.speak ?? "";
+    addTurn(c, { role: "voice", text: words });
+    speak(c, words);
+  }
+
+  function writeProposal(c: ActiveConversation, words: string): void {
+    c.composer.replaceDraft(words);
+    c.lastWritten = words;
+    c.situation = { ...c.situation, proposal: "in-draft" };
+  }
+
+  const executors: Readonly<Record<ConversationEffect, (c: ActiveConversation, payload: StepPayload) => void>> = {
+    brief: (c) => {
+      c.sinceReply = c.turns.length;
+      askAux(c, "conversation.brief", undefined);
+    },
+    "stop-playback": (c) => { stopSpeech(c); },
+    "speak-run-end": (c, payload) => { speak(c, runEndLine(c, payload.outcome)); },
+    "speak-answer": speakAnswer,
+    "cancel-proposal": (c, payload) => {
+      c.proposal = undefined;
+      c.situation = { ...c.situation, proposal: "none" };
+      speakAnswer(c, payload);
+    },
+    propose: (c, payload) => {
+      const words = payload.answer?.draft ?? "";
+      const spoken = payload.answer?.speak ?? "";
+      const place = proposalPlacement(c.composer.draft, c.lastWritten);
+      c.proposal = words;
+      if (place === "in-draft") writeProposal(c, words);
+      else c.situation = { ...c.situation, proposal: "kept-out" };
+      addTurn(c, { role: "voice", text: spoken });
+      speak(c, place === "in-draft" ? spoken : `${spoken} ${SPOKEN[language(c)].draftKept}`);
+    },
+    listen: (c) => {
+      stopSpeech(c);
+      c.liveText = "";
+    },
+    "finish-listening": (c) => { void c.listener?.toggle(deps.dictation.config()); },
+    "ask-aux": (c, payload) => {
+      const utterance = payload.utterance ?? "";
+      askAux(c, "conversation.turn", utterance);
+      addTurn(c, { role: "owner", text: utterance });
+    },
+    "write-kept-proposal": (c) => {
+      if (c.proposal !== undefined) writeProposal(c, c.proposal);
+    },
+    "proposal-sent": (c) => {
+      stopSpeech(c);
+      c.proposal = undefined;
+      c.situation = { ...c.situation, proposal: "none" };
+    },
+    "report-nothing": (c) => { c.note = NOTHING_LINE; },
+    pause: (c) => {
+      stopSpeech(c);
+      c.aux?.abort();
+    },
+    "say-resumed": (c) => { c.note = RESUMED_LINE; },
+    end: (c) => {
+      stopSpeech(c);
+      c.aux?.abort();
+      active = undefined;
+      closeMic(c);
+    },
+    "report-failure": (c, payload) => {
+      stopSpeech(c);
+      c.aux?.abort();
+      c.failure = payload.line ?? problem("Conversation stopped");
+    },
+    none: () => undefined,
+  };
+
+  function syncMic(c: ActiveConversation): void {
+    const wanted = active === c && micWanted(c.situation.state);
+    if (wanted && c.listener === undefined) openMic(c);
+    else if (!wanted && c.listener !== undefined) closeMic(c);
+  }
+
+  function closeMic(c: ActiveConversation): void {
+    c.micGeneration += 1;
+    const listener = c.listener;
+    c.listener = undefined;
+    c.listenerState = { kind: "idle" };
+    listener?.cancel();
+  }
+
+  function openMic(c: ActiveConversation): void {
+    c.micGeneration += 1;
+    const generation = c.micGeneration;
+    let heard = "";
+    const listener = deps.dictation.create({
+      onState: (state) => {
+        if (generation !== c.micGeneration) return;
+        c.listenerState = state;
+        if (state.kind === "idle") {
+          c.micGeneration += 1;
+          c.listener = undefined;
+          const words = heard.trim();
+          step(c, { kind: "utterance-final", heard: words !== "" }, { utterance: words });
+          return;
+        }
+        const line = dictationStatus(state);
+        if (line?.severity === "problem") {
+          closeMic(c);
+          step(c, { kind: "step-failed" }, { line: problem(`Could not hear you: ${line.text}`) });
+          return;
+        }
+        deps.redraw();
+      },
+      onTranscript: (text) => {
+        if (generation === c.micGeneration) heard = heard === "" ? text : `${heard} ${text}`;
+      },
+      onLiveTranscript: (text) => {
+        if (generation !== c.micGeneration) return;
+        heard = text;
+        c.liveText = text;
+        deps.redraw();
+      },
+    });
+    c.listener = listener;
+    void listener.toggle(deps.dictation.config());
+  }
+
+  function statusLine(c: ActiveConversation): ComposerStatusLine {
+    if (c.note !== undefined) return c.note;
+    switch (c.situation.state) {
+      case "off": return info("Conversation ended");
+      case "ready": return info("Conversation: tap Talk to speak");
+      case "waiting-for-agent": return info("Conversation: waiting for the agent's reply");
+      case "briefing": return info("Conversation: summarising the reply…");
+      case "speaking": return info(`Speaking: ${excerpt(c.speech ?? "")}`);
+      case "listening":
+        return info(c.listenerState.kind === "transcribing" ? "Transcribing what you said…" : `Listening… ${excerpt(c.liveText)}`.trimEnd());
+      case "thinking": return info("Conversation: thinking…");
+      case "confirming":
+        return c.situation.proposal === "kept-out"
+          ? info("Your draft already has text: tap Voice to replace it with the proposal")
+          : info("The draft is ready: edit it, tap Send to send it, or tap Talk to change it");
+      case "paused": return info("Paused: the app went to the background");
+      case "failed": return c.failure ?? problem("Conversation stopped");
+    }
+  }
+
+  function presentationOf(c: ActiveConversation): ContributionPresentation {
+    if (c.situation.state === "listening") return { title: "Done talking", icon: icons.talk, pressed: true };
+    if (c.speech !== undefined) return { title: "Stop speaking", icon: icons.stop, pressed: false };
+    if (c.situation.state === "confirming" && c.situation.proposal === "kept-out") return { title: "Replace the draft", icon: icons.talk, pressed: false };
+    return { title: "Talk", icon: icons.talk, pressed: false };
+  }
+
+  function openLog(): void {
+    const ui = context.ui;
+    const c = active;
+    if (ui === undefined || c === undefined) return;
+    let handle: PluginDialogHandle | undefined;
+    const close = (): void => { handle?.close(); };
+    handle = ui.showDialog({
+      label: "Voice conversation",
+      content: html`<div style="display:grid;gap:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+          <strong>Voice conversation</strong>
+          <button type="button" aria-label="Close" title="Close" style="display:inline-grid;place-items:center;min-width:44px;min-height:44px;border:0;background:none;color:inherit;cursor:pointer" @click=${close}>${ui.renderCloseIcon?.() ?? "Close"}</button>
+        </div>
+        <p style="margin:0;color:var(--pi-muted);font-size:0.9em">Kept in this page only, until the conversation ends.</p>
+        ${c.turns.length === 0
+          ? html`<p style="margin:0">Nothing said yet.</p>`
+          : html`<ol style="margin:0;padding:0;list-style:none;display:grid;gap:8px">${c.turns.map((turn) => html`<li><strong>${turn.role === "owner" ? "You" : "Voice"}:</strong> ${turn.text}</li>`)}</ol>`}
+        <button type="button" style="min-height:44px;border:1px solid var(--pi-border);border-radius:8px;background:var(--pi-surface);color:var(--pi-text);font:inherit;cursor:pointer" @click=${() => { close(); step(c, { kind: "stop" }); }}>End conversation</button>
+      </div>`,
+    });
+  }
+
+  const onVisibilityChange = (): void => {
+    if (active !== undefined) step(active, { kind: pageVisible() ? "page-visible" : "page-hidden" });
+  };
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibilityChange);
+
+  function activeFor(scope: SpeechScope | undefined): ActiveConversation | undefined {
+    return active !== undefined && sameScope(active.scope, scope) ? active : undefined;
+  }
+
+  return {
+    offered: () => context.callOperation !== undefined && context.ui !== undefined && context.sessions !== undefined && deps.dictation.offered(),
+    isOn: (scope) => activeFor(scope) !== undefined,
+    start: (composer, scope, cwd) => {
+      deps.unlockSpeech();
+      if (active !== undefined) step(active, { kind: "stop" });
+      const c: ActiveConversation = {
+        scope,
+        cwd,
+        composer,
+        situation: { state: "off", beforeListening: "ready", proposal: "none", agentRunning: false },
+        turns: [],
+        sinceReply: 0,
+        proposal: undefined,
+        lastWritten: undefined,
+        failure: undefined,
+        note: undefined,
+        speech: undefined,
+        speechGeneration: 0,
+        listener: undefined,
+        listenerState: { kind: "idle" },
+        liveText: "",
+        micGeneration: 0,
+        aux: undefined,
+      };
+      active = c;
+      step(c, { kind: "start" });
+    },
+    talk: (composer) => {
+      const c = activeFor(composerScope(composer));
+      if (c === undefined) return;
+      c.composer = composer;
+      deps.unlockSpeech();
+      step(c, { kind: "talk-tapped" });
+    },
+    noteComposer: (composer) => {
+      const c = activeFor(composerScope(composer));
+      if (c !== undefined && composer.signal?.aborted !== true) c.composer = composer;
+    },
+    presentation: (scope) => {
+      const c = activeFor(scope);
+      return c === undefined ? undefined : presentationOf(c);
+    },
+    status: (scope) => {
+      const c = activeFor(scope);
+      return c === undefined ? undefined : statusLine(c);
+    },
+    runStarted: (scope) => {
+      runs.add(scopeKey(scope));
+      const c = activeFor(scope);
+      if (c !== undefined) step(c, { kind: "run-started" });
+    },
+    runEnded: (scope, outcome) => {
+      runs.delete(scopeKey(scope));
+      const c = activeFor(scope);
+      if (c !== undefined) step(c, { kind: "run-ended", outcome }, { outcome });
+    },
+    sessionLeft: (scope) => {
+      const c = activeFor(scope);
+      if (c !== undefined) step(c, { kind: "stop" });
+    },
+    action: {
+      id: "voice-conversation",
+      title: "Voice conversation",
+      description: "What was said in this page's voice conversation, and End conversation",
+      enabled: () => active !== undefined,
+      disabledReason: () => (active === undefined ? "Start a conversation from the Voice button first" : undefined),
+      run: () => { openLog(); },
+    },
+    dispose: () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (active !== undefined) step(active, { kind: "stop" });
+    },
+  };
+}

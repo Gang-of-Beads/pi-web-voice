@@ -3,7 +3,7 @@ import { createBrowserVoiceRecorder } from "./lib/browserVoiceRecorder.js";
 import { LiveDictation } from "./lib/liveDictation.js";
 import { captureMicrophoneSamples } from "./lib/microphoneSamples.js";
 import { speechTokenRequester } from "./lib/speechTokenRequest.js";
-import { VoiceController } from "./lib/voiceController.js";
+import { VoiceController, type VoiceControllerCallbacks } from "./lib/voiceController.js";
 import { draftWithDictation } from "./lib/dictationDraft.js";
 import { isVoiceCaptureActive, type VoiceCaptureState } from "./lib/voiceCapture.js";
 import { parseReadAloudSettings, parseVoiceSettings } from "./voiceSettings.js";
@@ -58,7 +58,27 @@ const plugin: PiWebPlugin = {
       readAloudSettings = parseReadAloudSettings(event.settings);
     });
     const requestToken = speechTokenRequester(context.callOperation ?? (() => Promise.reject(new Error("This host does not offer plugin requests."))));
-    const readAloud = createReadAloud(context, { settings: () => readAloudSettings, requestToken });
+
+    function createController(callbacks: VoiceControllerCallbacks): VoiceController {
+      return new VoiceController({
+        recorder: createBrowserVoiceRecorder(),
+        requestToken,
+        createLiveDictation: (onText, onError) => new LiveDictation({
+          requestToken,
+          openSocket: (url) => new WebSocket(url),
+          captureAudio: captureMicrophoneSamples,
+          onText,
+          onError,
+          newRequestId: () => crypto.randomUUID().replaceAll("-", ""),
+        }),
+      }, callbacks);
+    }
+
+    const readAloud = createReadAloud(context, {
+      settings: () => readAloudSettings,
+      requestToken,
+      dictation: { offered: () => dictationOffered(config), config: () => config, create: createController },
+    });
 
     function startRun(composer: ComposerRuntimeContext): DictationRun {
       const previous = runOf(composer);
@@ -67,36 +87,22 @@ const plugin: PiWebPlugin = {
       const run: DictationRun = {
         composer,
         state: { kind: "idle" },
-        controller: new VoiceController(
-          {
-            recorder: createBrowserVoiceRecorder(),
-            requestToken,
-            createLiveDictation: (onText, onError) => new LiveDictation({
-              requestToken,
-              openSocket: (url) => new WebSocket(url),
-              captureAudio: captureMicrophoneSamples,
-              onText,
-              onError,
-              newRequestId: () => crypto.randomUUID().replaceAll("-", ""),
-            }),
+        controller: createController({
+          onState: (next) => {
+            run.state = next;
+            if (next.kind !== "listening") dictationBase = undefined;
+            if (next.kind === "idle") runs.delete(run);
+            composer.requestUpdate();
           },
-          {
-            onState: (next) => {
-              run.state = next;
-              if (next.kind !== "listening") dictationBase = undefined;
-              if (next.kind === "idle") runs.delete(run);
-              composer.requestUpdate();
-            },
-            onTranscript: (text) => {
-              dictationBase = undefined;
-              composer.insertText(text);
-            },
-            onLiveTranscript: (text) => {
-              dictationBase ??= composer.draft;
-              composer.replaceDraft(draftWithDictation(dictationBase, text));
-            },
+          onTranscript: (text) => {
+            dictationBase = undefined;
+            composer.insertText(text);
           },
-        ),
+          onLiveTranscript: (text) => {
+            dictationBase ??= composer.draft;
+            composer.replaceDraft(draftWithDictation(dictationBase, text));
+          },
+        }),
       };
       composer.signal?.addEventListener("abort", () => { void run.controller.stop(); }, { once: true });
       runs.add(run);
@@ -128,6 +134,7 @@ const plugin: PiWebPlugin = {
           },
         }, readAloud.composer],
         messageActions: [readAloud.messageAction],
+        actions: readAloud.actions,
       },
       dispose: () => {
         unsubscribe?.();

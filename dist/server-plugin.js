@@ -105,15 +105,153 @@ function parseLatestReplyInput(input) {
   }
   return { id: sessionId, cwd };
 }
-async function readLatestReply(port, ref) {
+async function readLastPage(port, ref) {
   if (port === void 0) return { kind: "unsupported" };
   try {
     const page = await port.readMessages(ref);
-    return page === void 0 ? { kind: "unreadable" } : latestReplyText(page.messages);
+    return page === void 0 ? { kind: "unreadable" } : { kind: "page", messages: page.messages };
   } catch (error) {
     if (error instanceof Error && error.message === SESSION_TRANSCRIPTS_NOT_READY) return { kind: "not-ready" };
     throw error;
   }
+}
+async function readLatestReply(port, ref) {
+  const page = await readLastPage(port, ref);
+  return page.kind === "page" ? latestReplyText(page.messages) : page;
+}
+
+// src/server/conversation.ts
+var CONVERSATION_SYSTEM_PROMPT = [
+  "You talk with the owner of a coding agent's session about the agent's work. Rules:",
+  "1. They listen, they do not read. Speak two to four short sentences. No markdown, lists, code or long paths; name a file by its file name.",
+  "2. Report only what the agent's reply and the owner's instruction say. Never invent results, test outcomes, file names, numbers or success. If the reply does not say whether something worked, say that it does not say.",
+  "3. If the reply asks the owner something or leaves a decision open, end with that question.",
+  "4. Answer in the language of the owner's last spoken words, else in the reply's language: Chinese to Chinese speech.",
+  "5. When the owner gives the agent an instruction, write it as draft: their meaning, complete and self-contained, nothing they did not ask for. Set intent to propose (revise when it changes your previous draft), read the draft back briefly and ask whether to send it. Never say it was sent. When the owner drops the instruction, set intent to cancel.",
+  '6. Answer with JSON only: {"speak": string, "intent": "report" | "answer" | "propose" | "revise" | "cancel", "draft"?: string}. Use report for a summary of the reply and answer for anything else.',
+  "The first user message holds the session's context, not the owner's words; the owner's spoken words are the user messages after it."
+].join("\n");
+var BRIEF_TASK = "The agent's run has ended. Report its final reply to the owner.";
+var TURN_TASK = "The owner is talking with you about this reply.";
+var MAX_TURNS = 10;
+var MAX_ANSWER_TOKENS = 400;
+var AUX_INTENTS = ["report", "answer", "propose", "revise", "cancel"];
+function field2(value, key) {
+  return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
+}
+function nonEmptyString2(value) {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : void 0;
+}
+function parseConversationRequest(input, operation) {
+  const id = nonEmptyString2(field2(input, "sessionId"));
+  const cwd = nonEmptyString2(field2(input, "cwd"));
+  if (id === void 0 || cwd === void 0) throw new Error(`conversation.${operation} needs a sessionId and a cwd.`);
+  const rawTurns = field2(input, "turns") ?? [];
+  if (!Array.isArray(rawTurns)) throw new Error(`conversation.${operation} needs turns as a list.`);
+  const turns = rawTurns.map((turn) => {
+    const role = field2(turn, "role");
+    const text = field2(turn, "text");
+    if (role !== "owner" && role !== "voice" || typeof text !== "string") throw new Error(`conversation.${operation} turns need a role (owner or voice) and a text.`);
+    return { role, text };
+  });
+  const draft = field2(input, "draft") ?? "";
+  if (typeof draft !== "string") throw new Error(`conversation.${operation} needs the draft as text.`);
+  const utterance = nonEmptyString2(field2(input, "utterance"));
+  if (operation === "turn" && utterance === void 0) throw new Error("conversation.turn needs what the reader said.");
+  return { id, cwd, turns: turns.slice(-MAX_TURNS), draft, utterance: operation === "turn" ? utterance : void 0 };
+}
+function latestExchange(messages) {
+  const reply = latestReplyText(messages);
+  const lastUser = [...messages].reverse().find((message) => field2(message, "role") === "user");
+  const instruction = lastUser === void 0 ? "" : messageText(lastUser);
+  return { instruction: instruction === "" ? void 0 : instruction, reply: reply.kind === "reply" ? reply.text : void 0 };
+}
+function quoted(title, text, absent) {
+  return text === void 0 || text.trim() === "" ? `${title} ${absent}` : `${title}
+"""
+${text}
+"""`;
+}
+function conversationMessages(request, exchange) {
+  const context = [
+    quoted("The owner's last instruction to the agent:", exchange.instruction, "(none)"),
+    quoted("The agent's final reply:", exchange.reply, "(the agent has not replied with text)"),
+    quoted("The draft in the owner's composer:", request.draft, "(empty)"),
+    request.utterance === void 0 ? BRIEF_TASK : TURN_TASK
+  ].join("\n\n");
+  const spoken = request.turns.map((turn) => ({ role: turn.role === "owner" ? "user" : "assistant", text: turn.text }));
+  if (request.utterance !== void 0) spoken.push({ role: "user", text: request.utterance });
+  const messages = [{ role: "user", text: context }];
+  for (const message of spoken) {
+    const last = messages.at(-1);
+    if (last !== void 0 && last.role === message.role) last.text = `${last.text}
+
+${message.text}`;
+    else messages.push({ ...message });
+  }
+  return messages;
+}
+function parseAuxReply(text) {
+  const trimmed = text.trim();
+  const unfenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/u.exec(trimmed)?.[1] ?? trimmed;
+  let parsed;
+  try {
+    parsed = JSON.parse(unfenced);
+  } catch {
+    return { speak: trimmed, intent: "answer" };
+  }
+  const speak = nonEmptyString2(field2(parsed, "speak"));
+  const intent = AUX_INTENTS.find((candidate) => candidate === field2(parsed, "intent"));
+  if (speak === void 0 || intent === void 0) return { speak: trimmed, intent: "answer" };
+  if (intent !== "propose" && intent !== "revise") return { speak, intent };
+  const draft = nonEmptyString2(field2(parsed, "draft"));
+  return draft === void 0 ? { speak, intent: "answer" } : { speak, intent, draft };
+}
+async function grantedModel(models, configured) {
+  if (configured !== void 0) return configured;
+  return (await models.list())[0]?.model;
+}
+async function answerConversation(deps, request, signal) {
+  const { settings, models } = deps;
+  if (settings.kind === "invalid") return { kind: "misconfigured", message: settings.message };
+  if (models === void 0) return { kind: "no-grant" };
+  const model = await grantedModel(models, settings.model);
+  if (model === void 0) return { kind: "no-grant" };
+  const page = await readLastPage(deps.transcripts, { id: request.id, cwd: request.cwd });
+  if (page.kind !== "page") return page;
+  const exchange = latestExchange(page.messages);
+  if (request.utterance === void 0 && exchange.reply === void 0) return { kind: "nothing-to-report" };
+  const reply = await models.complete({
+    model,
+    reasoning: settings.reasoning,
+    system: CONVERSATION_SYSTEM_PROMPT,
+    messages: conversationMessages(request, exchange),
+    maxTokens: MAX_ANSWER_TOKENS
+  }, signal);
+  if (reply.kind === "refused") return { kind: "refused", model, reason: reply.reason };
+  if (reply.kind === "failed") return { kind: "failed", message: reply.message };
+  if (reply.text.trim() === "") return { kind: "failed", message: "The model answered with nothing." };
+  return { kind: "answered", ...parseAuxReply(reply.text) };
+}
+function conversationAnswerJson(answer) {
+  return { ...answer };
+}
+
+// src/voiceSettings.ts
+var CONVERSATION_REASONING = ["off", "minimal", "low"];
+function parseConversationSettings(settings) {
+  const conversation = settings?.["conversation"];
+  if (conversation === void 0) return { kind: "valid", configured: false, model: void 0, reasoning: "off" };
+  if (typeof conversation !== "object" || conversation === null) return { kind: "invalid", message: "plugins.voice.settings.conversation must be an object." };
+  const record = { ...conversation };
+  const model = record["model"];
+  const reasoning = record["reasoning"] ?? "off";
+  if (model !== void 0 && (typeof model !== "string" || !model.includes("/"))) {
+    return { kind: "invalid", message: "plugins.voice.settings.conversation.model must be provider/model-id." };
+  }
+  const allowed = CONVERSATION_REASONING.find((candidate) => candidate === reasoning);
+  if (allowed === void 0) return { kind: "invalid", message: "plugins.voice.settings.conversation.reasoning must be off, minimal or low." };
+  return { kind: "valid", configured: true, model, reasoning: allowed };
 }
 
 // src/server-plugin.ts
@@ -140,21 +278,35 @@ var KEY_SOURCE_HEALTH = {
     message: `This PI WEB does not pass private settings to plugins, so ${PRIVATE_KEY_PATH} cannot be read. Upgrade PI WEB.`
   }
 };
+var NO_GRANT_MESSAGE = "Conversation needs a model granted to Voice in config (plugins.voice.models).";
+function conversationProblem(settings, hasModels) {
+  if (settings.kind === "invalid") return settings.message;
+  return settings.configured && !hasModels ? NO_GRANT_MESSAGE : void 0;
+}
+function withConversationProblem(health, problem) {
+  if (problem === void 0) return health;
+  return { status: "degraded", message: health.message === void 0 ? problem : `${health.message} ${problem}` };
+}
 var plugin = {
   apiVersion: 1,
   name: "Voice",
   activate: (context) => {
     const service = createAzureSpeechTokenService();
     const source = resolveAzureSpeechKey(context.settings, context.serverSettings);
-    const health = KEY_SOURCE_HEALTH[source.kind];
+    const conversationSettings = parseConversationSettings(context.settings);
+    const conversationDeps = { transcripts: context.ports?.sessionTranscripts, models: context.ports?.models, settings: conversationSettings };
+    const keyHealth = KEY_SOURCE_HEALTH[source.kind];
+    const health = withConversationProblem(keyHealth, conversationProblem(conversationSettings, conversationDeps.models !== void 0));
     return {
       operations: {
         "speech.token": async () => {
-          if (!("config" in source)) return { configured: false, reason: health.message ?? "Azure Speech is not configured on this machine." };
+          if (!("config" in source)) return { configured: false, reason: keyHealth.message ?? "Azure Speech is not configured on this machine." };
           const token = await service.issue(source.config);
           return { configured: true, token, region: source.config.region, expiresInSeconds: 540 };
         },
-        "reply.latest": async (input) => ({ ...await readLatestReply(context.ports?.sessionTranscripts, parseLatestReplyInput(input)) })
+        "reply.latest": async (input) => ({ ...await readLatestReply(context.ports?.sessionTranscripts, parseLatestReplyInput(input)) }),
+        "conversation.brief": async (input, { signal }) => conversationAnswerJson(await answerConversation(conversationDeps, parseConversationRequest(input, "brief"), signal)),
+        "conversation.turn": async (input, { signal }) => conversationAnswerJson(await answerConversation(conversationDeps, parseConversationRequest(input, "turn"), signal))
       },
       health: () => health
     };

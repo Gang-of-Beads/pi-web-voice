@@ -1,10 +1,11 @@
 # pi-web-voice
 
-A [PI WEB](https://github.com/Gang-of-Beads/pi-web) plugin for voice: a **Dictate** button in the composer turns what you say into prompt text, and a **Voice** button reads the agent's replies aloud.
+A [PI WEB](https://github.com/Gang-of-Beads/pi-web) plugin for voice: a **Dictate** button in the composer turns what you say into prompt text, and a **Voice** button reads the agent's replies aloud or talks them over with you.
 
 - Live dictation streams to Azure Speech, and words appear in the draft while you speak.
 - Without streaming, the clip is recorded and sent to a speech-to-text endpoint when you stop, such as Azure Speech or a Whisper-compatible service.
 - Replies are read with an Azure neural voice, or with the browser's own voice when Azure Speech is not configured.
+- In conversation mode a small model you grant to Voice reports each reply in a few spoken sentences, and what you agree on becomes the draft you send.
 - The Azure Speech key stays on the machine; the page only gets a token that expires.
 
 ## Requirements
@@ -12,6 +13,7 @@ A [PI WEB](https://github.com/Gang-of-Beads/pi-web) plugin for voice: a **Dictat
 - A PI WEB release later than 2.202610.12. Earlier releases bundle their own copy of this plugin, which wins over an installed one (Settings → PI WEB plugins reports the duplicate id).
 - PI WEB opened over HTTPS (or on `localhost`): browsers allow the microphone only on a secure page. See [remote access](https://github.com/Gang-of-Beads/pi-web/blob/main/docs/install.md#remote-access).
 - A speech-to-text service you configure, such as an Azure Speech resource.
+- For conversation mode: a PI WEB release newer than 2.202610.14 that lets plugins call models (`plugins.<id>.models`), and dictation configured.
 - For reading replies aloud: a PI WEB release newer than 2.202610.14. On older releases the Voice dialog offers only **Read the last reply**, and says that reading replies as they end needs a newer PI WEB.
 
 ## Install
@@ -98,6 +100,40 @@ What is read, and what is not:
 
 Without an `azureSpeech` block the browser's own voice reads, and the dialog says "browser voice (lower quality)". A browser with no voice of its own shows no Voice button.
 
+## Conversation mode
+
+**Start conversation** in the Voice dialog turns the session on screen into a spoken conversation. A model reports each reply instead of reading it, you answer by voice, and an instruction you agree on is written into the composer as the draft, where you can read and change it before you press **Send**. The model never sends anything.
+
+1. When a run ends (or at once, if the agent is idle), the model summarises the reply aloud in two to four sentences, in the language you last spoke, else the reply's, and ends with the reply's open question if it has one. It reports only what the reply says.
+2. While the mode is on, the Voice button is **Talk**: tap it, speak, and tap **Done talking** (a recorded clip also ends by itself when you stop speaking). The microphone is closed while Voice speaks; tapping Talk while it speaks stops it and listens.
+3. When you tell it what the agent should do, it writes that as the draft and asks whether to send it. A draft you typed yourself is never overwritten: Voice says so, and a tap on Voice replaces it with the proposal.
+4. Press **Send** as usual. The next reply is reported the same way.
+
+The action palette's **Voice conversation** shows what was said and **End conversation**. The conversation is kept only in this page: leaving the session or ending it drops it.
+
+The model sees the session's last instruction, the agent's final reply, what was said since that reply (at most ten turns), and the current draft; not tool output or earlier turns. An answer that is not the JSON it was asked for is spoken as it came and writes no draft.
+
+Grant Voice a model in the machine's config, next to `settings` (a cheap model without reasoning is enough), then restart the session daemon:
+
+```json
+{
+  "plugins": {
+    "voice": {
+      "models": ["provider/model-id"],
+      "settings": { "conversation": { "model": "provider/model-id", "reasoning": "off" } }
+    }
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `models` | The models Voice may call on this machine (PI WEB's model grant). Without it there is no conversation: the status line says "Conversation needs a model granted to Voice in config". |
+| `settings.conversation.model` | Which granted model talks. Default: the first one in `models`. |
+| `settings.conversation.reasoning` | `off` (default), `minimal` or `low`. Anything else is refused, and the plugin's card says so. |
+
+When a step fails, the status line says which and why: the model's refusal (no login on this machine, an unknown model, busy) or its error in its own words, a transcript that cannot be read, dictation, or speech. A run that was stopped, interrupted or failed while Voice waited is announced in one fixed line, without the model.
+
 ### Move a key out of public settings
 
 Earlier PI WEB releases read the key from `settings.azureSpeech.key`. A key there still works, but every browser that opens PI WEB can read it. To move it:
@@ -119,6 +155,7 @@ The plugin's card in **Settings → PI WEB Plugins** says where the key comes fr
 | Degraded, key readable by browsers | The key, or a copy of it, is in `settings.azureSpeech.key`. Move it as above. |
 | Degraded, no key | A region is set but `serverSettings.azureSpeech.key` is not. |
 | Degraded, older PI WEB | The host does not pass private settings to plugins. Upgrade PI WEB. |
+| Degraded, conversation | `settings.conversation` is malformed, or it is set and no model is granted to Voice (`models`). |
 
 When no token can be had, the composer says why and sends nothing.
 
@@ -130,6 +167,7 @@ Voice sends your audio only to the services you configure, and only while you di
 - **Live dictation** connects from the page straight to `settings.streaming.url`.
 - **Recorded clips** are uploaded from the page to `settings.endpoint`, with `Authorization: Bearer <token>` when an `azureSpeech` block is set.
 - **Reading aloud** sends the words being read from the page to `https://<region>.tts.speech.microsoft.com` with the same token, and only while it reads. The page asks the server part for the last reply's words through the plugin's `reply.latest` operation. With the browser's own voice, the words stay on the device (some systems' voices are online services of their own).
+- **Conversation mode** sends what you say to the speech-to-text service, as dictation does. The server part sends the session's last instruction, final reply, the conversation since that reply and the draft to the model granted to Voice, through PI WEB's own model logins on that machine; the page never sees a key. The conversation itself stays in the page.
 - **Read replies aloud** is stored in this browser's local storage (`pi-web-voice.read-replies`).
 - **Tokens.** The server part runs in the PI WEB session daemon, keeps the key, and exchanges it for a ten-minute token at `https://<resource>.cognitiveservices.azure.com/sts/v1.0/issueToken`, or `https://<region>.api.cognitive.microsoft.com/sts/v1.0/issueToken` without a `resource`. The page asks for a token through the plugin's `speech.token` operation.
 - **On disk.** The key sits in PI WEB's config file in plaintext; `serverSettings` keeps it from browsers, not from the machine.

@@ -29,7 +29,7 @@ function field(value: unknown, key: string): unknown {
  * A message's words as the transcript's Copy takes them: text parts, trimmed,
  * blank ones dropped, a blank line between.
  */
-function messageText(message: unknown): string {
+export function messageText(message: unknown): string {
   const content = field(message, "content");
   if (typeof content === "string") return content.trim();
   if (!Array.isArray(content)) return "";
@@ -67,17 +67,29 @@ export function parseLatestReplyInput(input: unknown): { readonly id: string; re
   return { id: sessionId, cwd };
 }
 
+/** The last transcript page's messages, or why there are none. */
+export type LastPage =
+  | { readonly kind: "page"; readonly messages: readonly unknown[] }
+  | { readonly kind: "not-ready" }
+  | { readonly kind: "unreadable" }
+  | { readonly kind: "unsupported" };
+
 /**
  * Reads the last page only: a page opens on a user-turn boundary, so it holds
  * the whole last run.
  */
-export async function readLatestReply(port: SessionTranscriptPort | undefined, ref: { readonly id: string; readonly cwd: string }): Promise<LatestReply> {
+export async function readLastPage(port: SessionTranscriptPort | undefined, ref: { readonly id: string; readonly cwd: string }): Promise<LastPage> {
   if (port === undefined) return { kind: "unsupported" };
   try {
     const page = await port.readMessages(ref);
-    return page === undefined ? { kind: "unreadable" } : latestReplyText(page.messages);
+    return page === undefined ? { kind: "unreadable" } : { kind: "page", messages: page.messages };
   } catch (error) {
     if (error instanceof Error && error.message === SESSION_TRANSCRIPTS_NOT_READY) return { kind: "not-ready" };
     throw error;
   }
+}
+
+export async function readLatestReply(port: SessionTranscriptPort | undefined, ref: { readonly id: string; readonly cwd: string }): Promise<LatestReply> {
+  const page = await readLastPage(port, ref);
+  return page.kind === "page" ? latestReplyText(page.messages) : page;
 }

@@ -138,6 +138,18 @@ export class VoiceController {
     if (isVoiceCaptureActive(this.state)) await this.toggle(this.activeConfig);
   }
 
+  /**
+   * Release the microphone and keep nothing: no transcription, no text. Used
+   * when what was being said no longer has anywhere to go (conversation mode
+   * paused or ended).
+   */
+  cancel(): void {
+    this.captureAttempt += 1;
+    this.closeLive();
+    this.deps.recorder.cancel();
+    if (this.state.kind !== "idle") this.setState({ kind: "idle" });
+  }
+
   private readonly routeStarters: Readonly<Record<DictationRoute["kind"], (route: DictationRoute, config: PiWebSpeechToTextConfig) => Promise<void>>> = {
     live: async (route) => {
       if (route.kind === "live") await this.startLive(route.socketUrl);

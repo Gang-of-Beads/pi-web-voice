@@ -62,6 +62,35 @@ export function parseReadAloudSettings(settings: PluginSettings | undefined): Re
   };
 }
 
+export type ConversationReasoning = "off" | "minimal" | "low";
+
+const CONVERSATION_REASONING: readonly ConversationReasoning[] = ["off", "minimal", "low"];
+
+/**
+ * Conversation mode's model, read by the server half. `model` absent means the
+ * first model granted to Voice (`plugins.voice.models`); `configured` says the
+ * install has a `conversation` block at all, so a missing grant is a problem
+ * worth naming only when conversation was asked for.
+ */
+export type ConversationSettings =
+  | { readonly kind: "valid"; readonly configured: boolean; readonly model: string | undefined; readonly reasoning: ConversationReasoning }
+  | { readonly kind: "invalid"; readonly message: string };
+
+export function parseConversationSettings(settings: PluginSettings | undefined): ConversationSettings {
+  const conversation = settings?.["conversation"];
+  if (conversation === undefined) return { kind: "valid", configured: false, model: undefined, reasoning: "off" };
+  if (typeof conversation !== "object" || conversation === null) return { kind: "invalid", message: "plugins.voice.settings.conversation must be an object." };
+  const record: Record<string, unknown> = { ...conversation };
+  const model = record["model"];
+  const reasoning = record["reasoning"] ?? "off";
+  if (model !== undefined && (typeof model !== "string" || !model.includes("/"))) {
+    return { kind: "invalid", message: "plugins.voice.settings.conversation.model must be provider/model-id." };
+  }
+  const allowed = CONVERSATION_REASONING.find((candidate) => candidate === reasoning);
+  if (allowed === undefined) return { kind: "invalid", message: "plugins.voice.settings.conversation.reasoning must be off, minimal or low." };
+  return { kind: "valid", configured: true, model, reasoning: allowed };
+}
+
 function parseStreaming(value: unknown): PiWebSpeechStreamingConfig | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const record: Record<string, unknown> = { ...value };

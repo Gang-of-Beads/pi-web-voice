@@ -20,8 +20,11 @@ export function sameScope(left: SpeechScope | undefined, right: SpeechScope | un
   return left !== undefined && right !== undefined && left.machineId === right.machineId && left.sessionId === right.sessionId;
 }
 
-/** What is read: the session's last reply (auto-read, Read the last reply), or one message row. */
-export type ReadingSource = { readonly kind: "reply" } | { readonly kind: "message"; readonly messageId: string };
+/** What is read: the session's last reply (auto-read, Read the last reply), one message row, or conversation mode's spoken answer. */
+export type ReadingSource = { readonly kind: "reply" } | { readonly kind: "message"; readonly messageId: string } | { readonly kind: "conversation" };
+
+/** How a reading ended: read to its end (or to its status line), stopped by anything, or failed with the line the composer shows. */
+export type ReadingEnd = { readonly kind: "finished" } | { readonly kind: "stopped" } | { readonly kind: "failed"; readonly line: ComposerStatusLine };
 
 /** The words to read, or the status line that says why there are none. */
 export type ReadingWords =
@@ -35,6 +38,8 @@ export interface ReadingRequest {
   readonly words: (signal: AbortSignal) => Promise<ReadingWords>;
   /** Redraw what shows this reading besides the composer (a message row). */
   readonly onChange?: () => void;
+  /** Told once, when the reading is over. */
+  readonly onEnd?: (end: ReadingEnd) => void;
 }
 
 /** Plays one synthesised piece; resolves when it ends or the signal aborts. */
@@ -198,31 +203,39 @@ export class ReadAloudPlayer {
   }
 
   private async perform(request: ReadingRequest, signal: AbortSignal): Promise<void> {
+    const end = await this.play(request, signal);
+    request.onEnd?.(signal.aborted ? { kind: "stopped" } : end);
+  }
+
+  private async play(request: ReadingRequest, signal: AbortSignal): Promise<ReadingEnd> {
+    const finished: ReadingEnd = { kind: "finished" };
     let playing = false;
     try {
       const words = await request.words(signal);
-      if (signal.aborted) return;
+      if (signal.aborted) return finished;
       if (words.kind === "notice") {
         this.setState({ kind: "notice", scope: request.scope, line: words.line });
-        return;
+        return finished;
       }
       const lang = speechLanguage(words.text);
       const pieces = speechChunks(cutForSpeech(speakableText(words.text, lang), this.deps.maxChars(), lang));
       if (pieces.length === 0) {
         this.setState({ kind: "notice", scope: request.scope, line: NO_WORDS_LINE });
-        return;
+        return finished;
       }
       const synthesize = await this.deps.engine().open(signal);
-      if (signal.aborted) return;
+      if (signal.aborted) return finished;
       playing = true;
       await speakPieces(pieces, synthesize, signal);
       if (!signal.aborted) this.setState({ kind: "idle" });
+      return finished;
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted) return finished;
       const line: ComposerStatusLine = isPlaybackBlocked(error)
         ? BLOCKED_LINE
         : { text: `${playing ? "Speech stopped" : "Cannot read aloud"}: ${this.deps.describeError(error)}`, severity: "problem" };
       this.step({ kind: "chunk-failed" }, { line });
+      return { kind: "failed", line };
     }
   }
 
@@ -236,5 +249,5 @@ export class ReadAloudPlayer {
 }
 
 function sameSource(left: ReadingSource, right: ReadingSource): boolean {
-  return left.kind === "message" ? right.kind === "message" && left.messageId === right.messageId : right.kind === "reply";
+  return left.kind === "message" ? right.kind === "message" && left.messageId === right.messageId : right.kind === left.kind;
 }
