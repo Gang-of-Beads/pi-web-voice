@@ -444,7 +444,6 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     }
     const controller = new AbortController();
     c.aux = controller;
-    // A turn that supersedes an answer still on its way tells the model what that answer's predecessor came to.
     const outcomes = [...c.outcomesInFlight, ...c.toolOutcomes];
     const input = {
       sessionId: c.scope.sessionId,

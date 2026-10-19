@@ -20,17 +20,20 @@ export function speechTokenRequester(callOperation: CallOperation): () => Promis
 }
 
 export function parseSpeechCredential(value: unknown): SpeechCredential {
-  if (typeof value !== "object" || value === null) throw new Error("The speech token response was not an object.");
-  const record: Record<string, unknown> = { ...value };
-  if (record["configured"] === false) {
-    const reason = record["reason"];
-    throw new Error(typeof reason === "string" && reason !== "" ? reason : "Azure Speech is not configured on this machine.");
-  }
-  const token = record["token"];
+  const { token, record } = parseTokenRecord(value, "Azure Speech is not configured on this machine.");
   const region = record["region"];
-  if (typeof token !== "string" || token === "") throw new Error("The speech token response carried no token.");
   if (typeof region !== "string" || region === "") throw new Error("The speech token response carried no region.");
   return { token, region };
+}
+
+function parseTokenRecord(value: unknown, unconfigured: string): { token: string; record: Record<string, unknown> } {
+  if (typeof value !== "object" || value === null) throw new Error("The speech token response was not an object.");
+  const record: Record<string, unknown> = { ...value };
+  const reason = record["reason"];
+  if (record["configured"] === false) throw new Error(typeof reason === "string" && reason !== "" ? reason : unconfigured);
+  const token = record["token"];
+  if (typeof token !== "string" || token === "") throw new Error("The speech token response carried no token.");
+  return { token, record };
 }
 
 /**
@@ -38,14 +41,5 @@ export function parseSpeechCredential(value: unknown): SpeechCredential {
  * (speechSocketClients.ts `SPEECH_TOKEN_OPERATIONS`); only the token is used.
  */
 export function socketTokenRequester(callOperation: CallOperation, operation: string): () => Promise<{ token: string }> {
-  return async () => {
-    const answer = await callOperation(operation);
-    if (typeof answer !== "object" || answer === null) throw new Error("The speech token response was not an object.");
-    const record: Record<string, unknown> = { ...answer };
-    const reason = record["reason"];
-    if (record["configured"] === false) throw new Error(typeof reason === "string" && reason !== "" ? reason : "Live transcription is not configured on this machine.");
-    const token = record["token"];
-    if (typeof token !== "string" || token === "") throw new Error("The speech token response carried no token.");
-    return { token };
-  };
+  return async () => ({ token: parseTokenRecord(await callOperation(operation), "Live transcription is not configured on this machine.").token });
 }

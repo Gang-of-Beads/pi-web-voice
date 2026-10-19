@@ -533,29 +533,22 @@ function speechTokenRequester(callOperation) {
   return async () => parseSpeechCredential(await callOperation("speech.token"));
 }
 function parseSpeechCredential(value) {
-  if (typeof value !== "object" || value === null) throw new Error("The speech token response was not an object.");
-  const record = { ...value };
-  if (record["configured"] === false) {
-    const reason = record["reason"];
-    throw new Error(typeof reason === "string" && reason !== "" ? reason : "Azure Speech is not configured on this machine.");
-  }
-  const token = record["token"];
+  const { token, record } = parseTokenRecord(value, "Azure Speech is not configured on this machine.");
   const region = record["region"];
-  if (typeof token !== "string" || token === "") throw new Error("The speech token response carried no token.");
   if (typeof region !== "string" || region === "") throw new Error("The speech token response carried no region.");
   return { token, region };
 }
+function parseTokenRecord(value, unconfigured) {
+  if (typeof value !== "object" || value === null) throw new Error("The speech token response was not an object.");
+  const record = { ...value };
+  const reason = record["reason"];
+  if (record["configured"] === false) throw new Error(typeof reason === "string" && reason !== "" ? reason : unconfigured);
+  const token = record["token"];
+  if (typeof token !== "string" || token === "") throw new Error("The speech token response carried no token.");
+  return { token, record };
+}
 function socketTokenRequester(callOperation, operation) {
-  return async () => {
-    const answer = await callOperation(operation);
-    if (typeof answer !== "object" || answer === null) throw new Error("The speech token response was not an object.");
-    const record = { ...answer };
-    const reason = record["reason"];
-    if (record["configured"] === false) throw new Error(typeof reason === "string" && reason !== "" ? reason : "Live transcription is not configured on this machine.");
-    const token = record["token"];
-    if (typeof token !== "string" || token === "") throw new Error("The speech token response carried no token.");
-    return { token };
-  };
+  return async () => ({ token: parseTokenRecord(await callOperation(operation), "Live transcription is not configured on this machine.").token });
 }
 
 // src/lib/speechToText.ts

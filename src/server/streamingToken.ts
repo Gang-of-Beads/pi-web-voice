@@ -7,13 +7,13 @@ import { parseStreaming } from "../voiceSettings.js";
  * stays here, in `serverSettings.streaming.key`; the page gets a token that
  * expires, minted from the same url the socket uses so the two cannot drift.
  *
- * - `openai-realtime`: `POST <socket url as https>/client_secrets` with
+ * - `openai-realtime`: `POST <socket url as http(s)>/client_secrets` with
  *   `Authorization: Bearer <key>` (OpenAI's Realtime client secrets, the
  *   `openai` SDK's `ClientSecretCreateParams`), creating a transcription
  *   session with the configured model and language and server VAD. A custom
  *   server must answer that request with `{ "value": "<token>" }` and accept
  *   the token on its socket (`openai-insecure-api-key.<token>` subprotocol).
- * - `deepgram`: `POST <socket origin as https>/v1/auth/grant` with
+ * - `deepgram`: `POST <socket origin as http(s)>/v1/auth/grant` with
  *   `Authorization: Token <key>`, answered with `{ "access_token" }`.
  */
 
@@ -73,8 +73,8 @@ export function resolveStreamingToken(settings: JsonObject, serverSettings: Json
   return { kind: "ready", config: { protocol, url, key, model, language: nonEmpty(streaming.language) } };
 }
 
-/** The https url a socket url's service answers plain requests on. */
-function httpsUrl(socketUrl: string): URL {
+/** The url a socket url's service answers plain requests on: ws→http, wss→https. */
+function requestUrl(socketUrl: string): URL {
   const url = new URL(socketUrl);
   url.protocol = url.protocol === "ws:" ? "http:" : "https:";
   url.search = "";
@@ -83,13 +83,13 @@ function httpsUrl(socketUrl: string): URL {
 }
 
 export function clientSecretsUrl(socketUrl: string): string {
-  const url = httpsUrl(socketUrl);
+  const url = requestUrl(socketUrl);
   url.pathname = `${url.pathname.replace(/\/+$/u, "")}/client_secrets`;
   return url.toString();
 }
 
 export function deepgramGrantUrl(socketUrl: string): string {
-  return new URL("/v1/auth/grant", httpsUrl(socketUrl).origin).toString();
+  return new URL("/v1/auth/grant", requestUrl(socketUrl).origin).toString();
 }
 
 function field(value: unknown, key: string): unknown {

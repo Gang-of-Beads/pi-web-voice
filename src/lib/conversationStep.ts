@@ -118,7 +118,7 @@ export interface ConversationStep {
 
 const STAY = (state: ConversationState): ConversationStep => ({ next: state, effect: "none" });
 
-/** States in which an utterance that ends is a turn for the model (the microphone is open there). */
+/** States in which an utterance that ends is a turn for the model (wherever MIC_OPEN lets the microphone be open; in speaking only under barge-in). */
 const HEARING: readonly ConversationState[] = ["listening", "waiting-for-agent", "briefing", "thinking", "confirming", "failed", "speaking"];
 
 /**

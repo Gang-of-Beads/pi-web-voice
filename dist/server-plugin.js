@@ -118,7 +118,7 @@ function resolveStreamingToken(settings, serverSettings) {
   }
   return { kind: "ready", config: { protocol, url, key, model, language: nonEmpty(streaming.language) } };
 }
-function httpsUrl(socketUrl) {
+function requestUrl(socketUrl) {
   const url = new URL(socketUrl);
   url.protocol = url.protocol === "ws:" ? "http:" : "https:";
   url.search = "";
@@ -126,12 +126,12 @@ function httpsUrl(socketUrl) {
   return url;
 }
 function clientSecretsUrl(socketUrl) {
-  const url = httpsUrl(socketUrl);
+  const url = requestUrl(socketUrl);
   url.pathname = `${url.pathname.replace(/\/+$/u, "")}/client_secrets`;
   return url.toString();
 }
 function deepgramGrantUrl(socketUrl) {
-  return new URL("/v1/auth/grant", httpsUrl(socketUrl).origin).toString();
+  return new URL("/v1/auth/grant", requestUrl(socketUrl).origin).toString();
 }
 function field(value, key) {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
