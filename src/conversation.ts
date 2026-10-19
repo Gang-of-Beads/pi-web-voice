@@ -1,5 +1,5 @@
 import type { ComposerRuntimeContext, ComposerStatusLine, ContributionPresentation, PluginAction, PluginActivationContext, PluginDialogHandle, SessionRunOutcome } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
-import { conversationStep, micWanted, proposalPlacement, type AuxIntent, type ConversationEffect, type ConversationEvent, type ConversationSituation } from "./lib/conversationStep.js";
+import { conversationStep, isSpokenYes, micWanted, proposalPlacement, type AuxIntent, type ConversationEffect, type ConversationEvent, type ConversationSituation } from "./lib/conversationStep.js";
 import { sameScope, type ReadAloudPlayer, type ReadingSource, type SpeechScope } from "./lib/readAloudPlayer.js";
 import { runFailedSentence, speechLanguage, type SpeechLanguage } from "./lib/speakableText.js";
 import type { VoiceController, VoiceControllerCallbacks } from "./lib/voiceController.js";
@@ -12,8 +12,10 @@ import type { ConversationTurn } from "./server/conversation.js";
  * Conversation mode, the page half: the auxiliary model reports the reply
  * that ended, the reader talks back with Talk (the Voice control), and an
  * instruction they agree on becomes the composer draft, visible and editable,
- * which the reader sends with Send. The model only proposes; nothing here
- * sends.
+ * which the reader sends with Send, or by saying a fixed yes-phrase after
+ * Talk: then the plugin presses Send for the draft on screen (the composer's
+ * `send()`), and the host marks the message as sent with Voice. The model only
+ * proposes; it never sends.
  *
  * One conversation per page, for the session on screen. Its turns live only in
  * this page while the mode is on: leaving the session or ending the mode drops
@@ -50,6 +52,8 @@ export interface ConversationDeps {
     readonly config: () => PiWebSpeechToTextConfig | undefined;
     readonly create: (callbacks: VoiceControllerCallbacks) => VoiceController;
   };
+  /** Hands-free on this device (offered for its device class and switched on). */
+  readonly handsFree: () => boolean;
   /** Whether a run of this session is going by the fleet board, when the page has heard; undefined when not known. */
   readonly boardStreaming: (scope: SpeechScope) => boolean | undefined;
   readonly redraw: () => void;
@@ -94,14 +98,20 @@ const MAX_STATUS_WORDS = 60;
 const SPOKEN: Readonly<Record<SpeechLanguage, {
   runEnded: Readonly<Record<"stopped" | "interrupted" | "unknown", string>>;
   draftKept: string;
+  sent: string;
+  tapSend: string;
 }>> = {
   zh: {
     runEnded: { stopped: "这次运行被停止了。", interrupted: "这次运行被打断了。", unknown: "不知道这次运行是怎么结束的。" },
     draftKept: "你的草稿里已有内容，点 Voice 替换。",
+    sent: "已发送。",
+    tapSend: "点发送按钮发送。",
   },
   en: {
     runEnded: { stopped: "The run was stopped.", interrupted: "The run was interrupted.", unknown: "Could not tell how the run ended." },
     draftKept: "Your draft already has text; tap Voice to replace it.",
+    sent: "Sent.",
+    tapSend: "Tap Send to send it.",
   },
 };
 
@@ -117,6 +127,14 @@ const NO_GRANT_LINE = problem("Conversation needs a model granted to Voice in co
 const NO_CWD_LINE = problem("Cannot read this session's reply here");
 const NOTHING_LINE = info("No reply to report yet; tap Talk to speak");
 const RESUMED_LINE = info("Resumed; tap Talk");
+
+/** What the composer's `send()` answered, when it did not send; a value newer than this plugin is "not sent". */
+const SEND_REFUSALS: Readonly<Record<string, ComposerStatusLine>> = {
+  left: problem("You left this session; nothing was sent"),
+  empty: problem("The draft is empty; nothing was sent"),
+  "not-stored": problem("This browser could not store the message; it is still in the composer"),
+};
+const NOT_SENT_LINE = problem("The message was not sent");
 
 const REFUSALS: Readonly<Record<string, (model: string) => string>> = {
   "not-granted": (model) => `The model ${model} is not granted to Voice in config`,
@@ -213,8 +231,11 @@ export function createConversation(context: PluginActivationContext, deps: Conve
   function step(c: ActiveConversation, event: ConversationEvent, payload: StepPayload = {}): void {
     if (active !== c) return;
     const before = c.situation.state;
-    const { next, effect } = conversationStep({ ...c.situation, agentRunning: agentRunning(c.scope) }, event);
-    if (next === before && effect === "none") return;
+    const { next, effect } = conversationStep({ ...c.situation, agentRunning: agentRunning(c.scope), canSend: c.composer.send !== undefined, handsFree: deps.handsFree() }, event);
+    if (next === before && effect === "none") {
+      syncMic(c);
+      return;
+    }
     c.note = undefined;
     if (next !== "failed") c.failure = undefined;
     c.situation = { ...c.situation, state: next, beforeListening: next === "listening" && before !== "listening" ? before : c.situation.beforeListening };
@@ -339,6 +360,25 @@ export function createConversation(context: PluginActivationContext, deps: Conve
       c.proposal = undefined;
       c.situation = { ...c.situation, proposal: "none" };
     },
+    send: (c) => {
+      const send = c.composer.send;
+      if (send === undefined) {
+        failSoon(c, NOT_SENT_LINE);
+        return;
+      }
+      send().then((result) => {
+        if (result === "sent") step(c, { kind: "sent" });
+        else step(c, { kind: "send-refused" }, { line: SEND_REFUSALS[result] ?? NOT_SENT_LINE });
+      }, (error: unknown) => {
+        step(c, { kind: "send-refused" }, { line: problem(`The message was not sent: ${describeError(error)}`) });
+      });
+    },
+    "say-sent": (c) => {
+      c.proposal = undefined;
+      c.situation = { ...c.situation, proposal: "none" };
+      speak(c, SPOKEN[language(c)].sent);
+    },
+    "say-tap-send": (c) => { speak(c, SPOKEN[language(c)].tapSend); },
     "report-nothing": (c) => { c.note = NOTHING_LINE; },
     pause: (c) => {
       stopSpeech(c);
@@ -360,7 +400,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
   };
 
   function syncMic(c: ActiveConversation): void {
-    const wanted = active === c && micWanted(c.situation.state);
+    const wanted = active === c && micWanted(c.situation.state, deps.handsFree());
     if (wanted && c.listener === undefined) openMic(c);
     else if (!wanted && c.listener !== undefined) closeMic(c);
   }
@@ -385,9 +425,10 @@ export function createConversation(context: PluginActivationContext, deps: Conve
           c.micGeneration += 1;
           c.listener = undefined;
           const words = heard.trim();
-          step(c, { kind: "utterance-final", heard: words !== "" }, { utterance: words });
+          step(c, { kind: "utterance-final", heard: words !== "", spokenYes: isSpokenYes(words) }, { utterance: words });
           return;
         }
+        if (state.kind === "speaking") step(c, { kind: "voice-heard" });
         const line = dictationStatus(state);
         if (line?.severity === "problem") {
           closeMic(c);
@@ -403,6 +444,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
         if (generation !== c.micGeneration) return;
         heard = text;
         c.liveText = text;
+        step(c, { kind: "voice-heard" });
         deps.redraw();
       },
     });
@@ -422,9 +464,11 @@ export function createConversation(context: PluginActivationContext, deps: Conve
         return info(c.listenerState.kind === "transcribing" ? "Transcribing what you said…" : `Listening… ${excerpt(c.liveText)}`.trimEnd());
       case "thinking": return info("Conversation: thinking…");
       case "confirming":
-        return c.situation.proposal === "kept-out"
-          ? info("Your draft already has text: tap Voice to replace it with the proposal")
-          : info("The draft is ready: edit it, tap Send to send it, or tap Talk to change it");
+        if (c.situation.proposal === "kept-out") return info("Your draft already has text: tap Voice to replace it with the proposal");
+        return c.composer.send === undefined
+          ? info("The draft is ready: edit it, tap Send to send it, or tap Talk to change it")
+          : info("The draft is ready: tap Send, or tap Talk and say \"send it\" (发送); tap Talk to change it");
+      case "sending": return info("Sending the draft…");
       case "paused": return info("Paused: the app went to the background");
       case "failed": return c.failure ?? problem("Conversation stopped");
     }
@@ -478,7 +522,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
         scope,
         cwd,
         composer,
-        situation: { state: "off", beforeListening: "ready", proposal: "none", agentRunning: false },
+        situation: { state: "off", beforeListening: "ready", proposal: "none", agentRunning: false, canSend: false, handsFree: false },
         turns: [],
         sinceReply: 0,
         proposal: undefined,

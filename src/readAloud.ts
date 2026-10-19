@@ -1,5 +1,6 @@
 import type { ComposerContribution, ComposerRuntimeContext, ComposerStatusLine, MessageActionContribution, MessageActionRow, PluginAction, PluginActivationContext, PluginDialogHandle, SessionFactScope, SessionRunEndedFact } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
 import { createConversation, type ConversationDeps } from "./conversation.js";
+import { deviceClass, handsFreeOffered } from "./lib/handsFree.js";
 import { ReadAloudPlayer, sameScope, type ReadingSource, type ReadingWords, type SpeechEngine, type SpeechScope } from "./lib/readAloudPlayer.js";
 import { runEndReading, type RunEndReading } from "./lib/playbackStep.js";
 import { runFailedSentence } from "./lib/speakableText.js";
@@ -25,6 +26,7 @@ import type { ReadAloudSettings } from "./voiceSettings.js";
  */
 
 const READ_REPLIES_KEY = "pi-web-voice.read-replies";
+const HANDS_FREE_KEY = "pi-web-voice.hands-free";
 
 export interface ReadAloud {
   readonly composer: ComposerContribution;
@@ -69,21 +71,31 @@ function composerScope(composer: Pick<ComposerRuntimeContext, "machineId" | "ses
   return machineId === undefined || sessionId === undefined ? undefined : { machineId, sessionId };
 }
 
-function readRepliesOn(): boolean {
+/** A per-device switch kept in this browser; off unless stored on. */
+function switchOn(key: string): boolean {
   try {
-    return localStorage.getItem(READ_REPLIES_KEY) === "on";
+    return localStorage.getItem(key) === "on";
   } catch {
     return false;
   }
 }
 
-function storeReadReplies(on: boolean): void {
+function storeSwitch(key: string, on: boolean): void {
   try {
-    if (on) localStorage.setItem(READ_REPLIES_KEY, "on");
-    else localStorage.removeItem(READ_REPLIES_KEY);
+    if (on) localStorage.setItem(key, "on");
+    else localStorage.removeItem(key);
   } catch {
     // The switch reads the stored value back, so a browser that keeps nothing shows "Off".
   }
+}
+
+function readRepliesOn(): boolean {
+  return switchOn(READ_REPLIES_KEY);
+}
+
+/** The Hands-free switch exists only on a device class whose device test passed. */
+function handsFreeOfferedHere(): boolean {
+  return typeof navigator !== "undefined" && handsFreeOffered(deviceClass(navigator));
 }
 
 function pageVisible(): boolean {
@@ -130,6 +142,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     unlockSpeech: () => { engine()?.unlock(); },
     voiceLanguage: () => (deps.settings().voice.startsWith("zh") ? "zh" : "en"),
     dictation: deps.dictation,
+    handsFree: () => handsFreeOfferedHere() && switchOn(HANDS_FREE_KEY),
     boardStreaming: (scope) => context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.streaming,
     redraw: () => { redrawComposer?.(); },
   });
@@ -221,9 +234,9 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     return settings.engine === "azure" ? `Speaks with the Azure voice ${settings.voice}.` : "Speaks with the browser voice (lower quality).";
   }
 
-  function toggleReadReplies(event: Event): void {
-    storeReadReplies(!readRepliesOn());
-    const on = readRepliesOn();
+  function toggleSwitch(key: string, event: Event): void {
+    storeSwitch(key, !switchOn(key));
+    const on = switchOn(key);
     const target = event.currentTarget;
     if (target instanceof HTMLElement) {
       target.setAttribute("aria-checked", String(on));
@@ -251,7 +264,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
         <p style=${NOTE_STYLE}>${engineLabel()}</p>
         ${context.sessions === undefined
           ? html`<p style=${NOTE_STYLE}>Reading replies as they end needs a newer PI WEB.</p>`
-          : html`<button type="button" role="switch" aria-checked=${String(on)} style=${ROW_STYLE} @click=${toggleReadReplies}>
+          : html`<button type="button" role="switch" aria-checked=${String(on)} style=${ROW_STYLE} @click=${(event: Event) => { toggleSwitch(READ_REPLIES_KEY, event); }}>
               <span>Read replies aloud</span><span data-switch-state>${on ? "On" : "Off"}</span>
             </button>
             <p style=${NOTE_STYLE}>Each reply that ends while this page is on screen, on this device only.</p>`}
@@ -262,6 +275,12 @@ export function createReadAloud(context: PluginActivationContext, deps: {
           ? null
           : html`<button type="button" style=${ROW_STYLE} @click=${() => { close(); conversation.start(composerContext, scope, cwd); }}>Start conversation</button>
             <p style=${NOTE_STYLE}>A model reports each reply and talks it over with you; what you agree on becomes the draft, and you send it.</p>`}
+        ${scope === undefined || !conversation.offered() || !handsFreeOfferedHere()
+          ? null
+          : html`<button type="button" role="switch" aria-checked=${String(switchOn(HANDS_FREE_KEY))} style=${ROW_STYLE} @click=${(event: Event) => { toggleSwitch(HANDS_FREE_KEY, event); }}>
+              <span>Hands-free conversation</span><span data-switch-state>${switchOn(HANDS_FREE_KEY) ? "On" : "Off"}</span>
+            </button>
+            <p style=${NOTE_STYLE}>The microphone stays open while Voice speaks, so you can cut in by voice, and listens again after it; on this device only.</p>`}
       </div>`,
     });
   }

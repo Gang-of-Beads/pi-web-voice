@@ -3,8 +3,9 @@ import type { SessionRunOutcome } from "@gang-of-beads/pi-web-plugin-api/plugin-
 /**
  * Conversation mode's decisions, as pure classifiers: where the conversation
  * goes on each event and what that does (`conversationStep`), whether the
- * microphone is open (`micWanted`), and whether a proposal may replace the
- * draft (`proposalPlacement`). Their executors are Records in
+ * microphone is open (`micWanted`), whether a proposal may replace the
+ * draft (`proposalPlacement`), and whether words heard are a spoken yes
+ * (`isSpokenYes`). Their executors are Records in
  * conversation.ts, so every branch is named here and nowhere else.
  */
 
@@ -21,6 +22,8 @@ export type ConversationState =
   | "thinking"
   /** A proposal is open: in the draft for the reader to send, or waiting to replace a draft that held other text. */
   | "confirming"
+  /** The plugin pressed Send for the draft after a spoken yes; waiting for the composer's answer. */
+  | "sending"
   | "paused"
   | "failed";
 
@@ -37,6 +40,10 @@ export interface ConversationSituation {
   readonly proposal: ProposalPlace;
   /** A run of this session is going, as far as this page knows. */
   readonly agentRunning: boolean;
+  /** The composer can press Send for the plugin (`send()`; absent on older hosts). */
+  readonly canSend: boolean;
+  /** Hands-free on this device: the microphone stays open while Voice speaks, and listens again after it. */
+  readonly handsFree: boolean;
 }
 
 export type ConversationEvent =
@@ -52,8 +59,14 @@ export type ConversationEvent =
   | { readonly kind: "playback-done" }
   /** The Voice control, which is Talk in conversation mode. */
   | { readonly kind: "talk-tapped" }
-  /** The microphone closed; `heard` is whether any words came of it. */
-  | { readonly kind: "utterance-final"; readonly heard: boolean }
+  /** The microphone closed; `heard` is whether any words came of it, `spokenYes` whether they were a yes-phrase. */
+  | { readonly kind: "utterance-final"; readonly heard: boolean; readonly spokenYes: boolean }
+  /** Hands-free: the reader's voice was heard while Voice spoke (barge-in). */
+  | { readonly kind: "voice-heard" }
+  /** The composer sent the draft. */
+  | { readonly kind: "sent" }
+  /** The composer did not send it (left, empty, not stored); the line says why. */
+  | { readonly kind: "send-refused" }
   | { readonly kind: "page-hidden" }
   | { readonly kind: "page-visible" }
   /** The session was left, or the reader ended the conversation. */
@@ -73,6 +86,9 @@ export type ConversationEffect =
   | "ask-aux"
   | "write-kept-proposal"
   | "proposal-sent"
+  | "send"
+  | "say-sent"
+  | "say-tap-send"
   | "report-nothing"
   | "pause"
   | "say-resumed"
@@ -101,13 +117,17 @@ const STAY = (state: ConversationState): ConversationStep => ({ next: state, eff
  * | waiting-for-agent | run-ended otherwise | speaking | speak-run-end (a fixed line, no model call) |
  * | briefing | aux-answered | speaking | speak-answer |
  * | briefing | nothing-to-report | ready | report-nothing |
- * | speaking | playback-done | confirming (a proposal is open) / ready | none |
+ * | speaking | playback-done | confirming (a proposal is open) / ready; hands-free: listening | none |
+ * | speaking (hands-free) | voice-heard | listening | stop-playback (barge-in) |
  * | speaking, ready, waiting-for-agent, failed | talk-tapped | listening | listen |
  * | confirming, proposal in the draft | talk-tapped | listening | listen |
  * | confirming, proposal kept out | talk-tapped | confirming | write-kept-proposal |
  * | listening | talk-tapped | listening | finish-listening (the utterance ends) |
- * | listening | utterance-final, nothing heard | the state before listening (ready after failed: the tap cleared the failure) | none |
- * | listening | utterance-final, words heard | thinking | ask-aux |
+ * | listening | utterance-final, nothing heard | the state before listening (see `returnState`) | none |
+ * | listening, after confirming with the proposal in the draft | utterance-final, a spoken yes | sending / speaking without `send()` | send / say-tap-send |
+ * | listening | utterance-final, other words heard | thinking | ask-aux |
+ * | sending | sent | waiting-for-agent | say-sent |
+ * | sending | send-refused | failed | report-failure |
  * | thinking | aux-answered propose / revise | confirming | propose |
  * | thinking | aux-answered cancel | speaking | cancel-proposal |
  * | thinking | aux-answered report / answer | speaking | speak-answer |
@@ -147,13 +167,35 @@ export function conversationStep(situation: ConversationSituation, event: Conver
       return state === "briefing" ? { next: "ready", effect: "report-nothing" } : STAY(state);
     case "playback-done":
       if (state !== "speaking") return STAY(state);
+      if (situation.handsFree) return { next: "listening", effect: "none" };
       return { next: situation.proposal === "none" ? "ready" : "confirming", effect: "none" };
+    case "voice-heard":
+      return state === "speaking" && situation.handsFree ? { next: "listening", effect: "stop-playback" } : STAY(state);
+    case "sent":
+      return state === "sending" ? { next: "waiting-for-agent", effect: "say-sent" } : STAY(state);
+    case "send-refused":
+      return state === "sending" ? { next: "failed", effect: "report-failure" } : STAY(state);
     case "talk-tapped": return talkTapped(situation);
     case "utterance-final":
       if (state !== "listening") return STAY(state);
-      if (event.heard) return { next: "thinking", effect: "ask-aux" };
-      return { next: situation.beforeListening === "failed" ? "ready" : situation.beforeListening, effect: "none" };
+      if (!event.heard) return { next: returnState(situation), effect: "none" };
+      if (event.spokenYes && returnState(situation) === "confirming" && situation.proposal === "in-draft") {
+        return situation.canSend ? { next: "sending", effect: "send" } : { next: "speaking", effect: "say-tap-send" };
+      }
+      return { next: "thinking", effect: "ask-aux" };
   }
+}
+
+/**
+ * Where listening returns to when nothing was heard, and what a yes answers:
+ * the state before it, except that a failure the tap cleared is `ready`, and
+ * speech that Talk (or hands-free) cut is over, so it is `confirming` when a
+ * proposal is open and `ready` otherwise.
+ */
+function returnState(situation: ConversationSituation): ConversationState {
+  if (situation.beforeListening === "failed") return "ready";
+  if (situation.beforeListening === "speaking") return situation.proposal === "none" ? "ready" : "confirming";
+  return situation.beforeListening;
 }
 
 function talkTapped(situation: ConversationSituation): ConversationStep {
@@ -172,9 +214,23 @@ function talkTapped(situation: ConversationSituation): ConversationStep {
   }
 }
 
-/** The microphone is open exactly while the conversation listens. */
-export function micWanted(state: ConversationState): boolean {
-  return state === "listening";
+/** The microphone is open while the conversation listens, and hands-free also while Voice speaks (for barge-in). */
+export function micWanted(state: ConversationState, handsFree: boolean): boolean {
+  return state === "listening" || (handsFree && state === "speaking");
+}
+
+/** The fixed yes-phrases a spoken send accepts, compared after `spokenPhrase`; nothing else sends. */
+export const SPOKEN_YES_PHRASES: readonly string[] = ["发送", "发吧", "确认", "send", "send it", "yes send"];
+
+/** Lowercase, punctuation dropped, spaces collapsed: "Yes, send." and "yes send" are one phrase. */
+function spokenPhrase(text: string): string {
+  return text.toLowerCase().replace(/[\p{P}\p{S}]/gu, " ").replace(/\s+/gu, " ").trim();
+}
+
+/** Whether the words are exactly one of the yes-phrases: checked here, never by the model. */
+export function isSpokenYes(text: string): boolean {
+  const phrase = spokenPhrase(text);
+  return SPOKEN_YES_PHRASES.includes(phrase);
 }
 
 /**

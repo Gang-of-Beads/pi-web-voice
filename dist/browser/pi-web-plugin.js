@@ -874,14 +874,29 @@ function conversationStep(situation, event) {
       return state === "briefing" ? { next: "ready", effect: "report-nothing" } : STAY(state);
     case "playback-done":
       if (state !== "speaking") return STAY(state);
+      if (situation.handsFree) return { next: "listening", effect: "none" };
       return { next: situation.proposal === "none" ? "ready" : "confirming", effect: "none" };
+    case "voice-heard":
+      return state === "speaking" && situation.handsFree ? { next: "listening", effect: "stop-playback" } : STAY(state);
+    case "sent":
+      return state === "sending" ? { next: "waiting-for-agent", effect: "say-sent" } : STAY(state);
+    case "send-refused":
+      return state === "sending" ? { next: "failed", effect: "report-failure" } : STAY(state);
     case "talk-tapped":
       return talkTapped(situation);
     case "utterance-final":
       if (state !== "listening") return STAY(state);
-      if (event.heard) return { next: "thinking", effect: "ask-aux" };
-      return { next: situation.beforeListening === "failed" ? "ready" : situation.beforeListening, effect: "none" };
+      if (!event.heard) return { next: returnState(situation), effect: "none" };
+      if (event.spokenYes && returnState(situation) === "confirming" && situation.proposal === "in-draft") {
+        return situation.canSend ? { next: "sending", effect: "send" } : { next: "speaking", effect: "say-tap-send" };
+      }
+      return { next: "thinking", effect: "ask-aux" };
   }
+}
+function returnState(situation) {
+  if (situation.beforeListening === "failed") return "ready";
+  if (situation.beforeListening === "speaking") return situation.proposal === "none" ? "ready" : "confirming";
+  return situation.beforeListening;
 }
 function talkTapped(situation) {
   switch (situation.state) {
@@ -898,8 +913,16 @@ function talkTapped(situation) {
       return STAY(situation.state);
   }
 }
-function micWanted(state) {
-  return state === "listening";
+function micWanted(state, handsFree) {
+  return state === "listening" || handsFree && state === "speaking";
+}
+var SPOKEN_YES_PHRASES = ["\u53D1\u9001", "\u53D1\u5427", "\u786E\u8BA4", "send", "send it", "yes send"];
+function spokenPhrase(text) {
+  return text.toLowerCase().replace(/[\p{P}\p{S}]/gu, " ").replace(/\s+/gu, " ").trim();
+}
+function isSpokenYes(text) {
+  const phrase = spokenPhrase(text);
+  return SPOKEN_YES_PHRASES.includes(phrase);
 }
 function proposalPlacement(draft, previousProposal) {
   return draft.trim() === "" || draft === previousProposal ? "in-draft" : "kept-out";
@@ -1245,11 +1268,15 @@ var MAX_STATUS_WORDS = 60;
 var SPOKEN = {
   zh: {
     runEnded: { stopped: "\u8FD9\u6B21\u8FD0\u884C\u88AB\u505C\u6B62\u4E86\u3002", interrupted: "\u8FD9\u6B21\u8FD0\u884C\u88AB\u6253\u65AD\u4E86\u3002", unknown: "\u4E0D\u77E5\u9053\u8FD9\u6B21\u8FD0\u884C\u662F\u600E\u4E48\u7ED3\u675F\u7684\u3002" },
-    draftKept: "\u4F60\u7684\u8349\u7A3F\u91CC\u5DF2\u6709\u5185\u5BB9\uFF0C\u70B9 Voice \u66FF\u6362\u3002"
+    draftKept: "\u4F60\u7684\u8349\u7A3F\u91CC\u5DF2\u6709\u5185\u5BB9\uFF0C\u70B9 Voice \u66FF\u6362\u3002",
+    sent: "\u5DF2\u53D1\u9001\u3002",
+    tapSend: "\u70B9\u53D1\u9001\u6309\u94AE\u53D1\u9001\u3002"
   },
   en: {
     runEnded: { stopped: "The run was stopped.", interrupted: "The run was interrupted.", unknown: "Could not tell how the run ended." },
-    draftKept: "Your draft already has text; tap Voice to replace it."
+    draftKept: "Your draft already has text; tap Voice to replace it.",
+    sent: "Sent.",
+    tapSend: "Tap Send to send it."
   }
 };
 function problem(text) {
@@ -1262,6 +1289,12 @@ var NO_GRANT_LINE = problem("Conversation needs a model granted to Voice in conf
 var NO_CWD_LINE = problem("Cannot read this session's reply here");
 var NOTHING_LINE = info("No reply to report yet; tap Talk to speak");
 var RESUMED_LINE = info("Resumed; tap Talk");
+var SEND_REFUSALS = {
+  left: problem("You left this session; nothing was sent"),
+  empty: problem("The draft is empty; nothing was sent"),
+  "not-stored": problem("This browser could not store the message; it is still in the composer")
+};
+var NOT_SENT_LINE = problem("The message was not sent");
 var REFUSALS = {
   "not-granted": (model) => `The model ${model} is not granted to Voice in config`,
   "unknown-model": (model) => `This machine does not know the model ${model}`,
@@ -1340,8 +1373,11 @@ function createConversation(context, deps) {
   function step(c, event, payload = {}) {
     if (active !== c) return;
     const before = c.situation.state;
-    const { next, effect } = conversationStep({ ...c.situation, agentRunning: agentRunning(c.scope) }, event);
-    if (next === before && effect === "none") return;
+    const { next, effect } = conversationStep({ ...c.situation, agentRunning: agentRunning(c.scope), canSend: c.composer.send !== void 0, handsFree: deps.handsFree() }, event);
+    if (next === before && effect === "none") {
+      syncMic(c);
+      return;
+    }
     c.note = void 0;
     if (next !== "failed") c.failure = void 0;
     c.situation = { ...c.situation, state: next, beforeListening: next === "listening" && before !== "listening" ? before : c.situation.beforeListening };
@@ -1466,6 +1502,27 @@ function createConversation(context, deps) {
       c.proposal = void 0;
       c.situation = { ...c.situation, proposal: "none" };
     },
+    send: (c) => {
+      const send = c.composer.send;
+      if (send === void 0) {
+        failSoon(c, NOT_SENT_LINE);
+        return;
+      }
+      send().then((result) => {
+        if (result === "sent") step(c, { kind: "sent" });
+        else step(c, { kind: "send-refused" }, { line: SEND_REFUSALS[result] ?? NOT_SENT_LINE });
+      }, (error) => {
+        step(c, { kind: "send-refused" }, { line: problem(`The message was not sent: ${describeError(error)}`) });
+      });
+    },
+    "say-sent": (c) => {
+      c.proposal = void 0;
+      c.situation = { ...c.situation, proposal: "none" };
+      speak(c, SPOKEN[language(c)].sent);
+    },
+    "say-tap-send": (c) => {
+      speak(c, SPOKEN[language(c)].tapSend);
+    },
     "report-nothing": (c) => {
       c.note = NOTHING_LINE;
     },
@@ -1490,7 +1547,7 @@ function createConversation(context, deps) {
     none: () => void 0
   };
   function syncMic(c) {
-    const wanted = active === c && micWanted(c.situation.state);
+    const wanted = active === c && micWanted(c.situation.state, deps.handsFree());
     if (wanted && c.listener === void 0) openMic(c);
     else if (!wanted && c.listener !== void 0) closeMic(c);
   }
@@ -1513,9 +1570,10 @@ function createConversation(context, deps) {
           c.micGeneration += 1;
           c.listener = void 0;
           const words = heard.trim();
-          step(c, { kind: "utterance-final", heard: words !== "" }, { utterance: words });
+          step(c, { kind: "utterance-final", heard: words !== "", spokenYes: isSpokenYes(words) }, { utterance: words });
           return;
         }
+        if (state.kind === "speaking") step(c, { kind: "voice-heard" });
         const line = dictationStatus(state);
         if (line?.severity === "problem") {
           closeMic(c);
@@ -1531,6 +1589,7 @@ function createConversation(context, deps) {
         if (generation !== c.micGeneration) return;
         heard = text;
         c.liveText = text;
+        step(c, { kind: "voice-heard" });
         deps.redraw();
       }
     });
@@ -1555,7 +1614,10 @@ function createConversation(context, deps) {
       case "thinking":
         return info("Conversation: thinking\u2026");
       case "confirming":
-        return c.situation.proposal === "kept-out" ? info("Your draft already has text: tap Voice to replace it with the proposal") : info("The draft is ready: edit it, tap Send to send it, or tap Talk to change it");
+        if (c.situation.proposal === "kept-out") return info("Your draft already has text: tap Voice to replace it with the proposal");
+        return c.composer.send === void 0 ? info("The draft is ready: edit it, tap Send to send it, or tap Talk to change it") : info('The draft is ready: tap Send, or tap Talk and say "send it" (\u53D1\u9001); tap Talk to change it');
+      case "sending":
+        return info("Sending the draft\u2026");
       case "paused":
         return info("Paused: the app went to the background");
       case "failed":
@@ -1609,7 +1671,7 @@ function createConversation(context, deps) {
         scope,
         cwd,
         composer,
-        situation: { state: "off", beforeListening: "ready", proposal: "none", agentRunning: false },
+        situation: { state: "off", beforeListening: "ready", proposal: "none", agentRunning: false, canSend: false, handsFree: false },
         turns: [],
         sinceReply: 0,
         proposal: void 0,
@@ -1675,6 +1737,20 @@ function createConversation(context, deps) {
       if (active !== void 0) step(active, { kind: "stop" });
     }
   };
+}
+
+// src/lib/handsFree.ts
+var HANDS_FREE_PASSED_DEVICE_CLASSES = [];
+function deviceClass(device) {
+  const agent = device.userAgent;
+  if (/iPhone|iPad|iPod/u.test(agent)) return "ios";
+  if (/Macintosh/u.test(agent) && device.maxTouchPoints > 1) return "ios";
+  if (/Android/u.test(agent)) return "android";
+  if (/Windows|Macintosh|X11|Linux|CrOS/u.test(agent)) return "desktop";
+  return "unknown";
+}
+function handsFreeOffered(device) {
+  return HANDS_FREE_PASSED_DEVICE_CLASSES.includes(device);
 }
 
 // src/lib/azureTextToSpeech.ts
@@ -1799,6 +1875,7 @@ function createBrowserSpeechEngine(synthesis) {
 
 // src/readAloud.ts
 var READ_REPLIES_KEY = "pi-web-voice.read-replies";
+var HANDS_FREE_KEY = "pi-web-voice.hands-free";
 var REPLY_NOTICES = {
   "no-text": { text: "The last reply has no text to read", severity: "info" },
   "not-ready": { text: "This machine is still starting; try again", severity: "info" },
@@ -1823,19 +1900,25 @@ function composerScope2(composer) {
   const { machineId, sessionId } = composer;
   return machineId === void 0 || sessionId === void 0 ? void 0 : { machineId, sessionId };
 }
-function readRepliesOn() {
+function switchOn(key) {
   try {
-    return localStorage.getItem(READ_REPLIES_KEY) === "on";
+    return localStorage.getItem(key) === "on";
   } catch {
     return false;
   }
 }
-function storeReadReplies(on) {
+function storeSwitch(key, on) {
   try {
-    if (on) localStorage.setItem(READ_REPLIES_KEY, "on");
-    else localStorage.removeItem(READ_REPLIES_KEY);
+    if (on) localStorage.setItem(key, "on");
+    else localStorage.removeItem(key);
   } catch {
   }
+}
+function readRepliesOn() {
+  return switchOn(READ_REPLIES_KEY);
+}
+function handsFreeOfferedHere() {
+  return typeof navigator !== "undefined" && handsFreeOffered(deviceClass(navigator));
 }
 function pageVisible2() {
   return typeof document === "undefined" || document.visibilityState === "visible";
@@ -1875,6 +1958,7 @@ function createReadAloud(context, deps) {
     },
     voiceLanguage: () => deps.settings().voice.startsWith("zh") ? "zh" : "en",
     dictation: deps.dictation,
+    handsFree: () => handsFreeOfferedHere() && switchOn(HANDS_FREE_KEY),
     boardStreaming: (scope) => context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.streaming,
     redraw: () => {
       redrawComposer?.();
@@ -1956,9 +2040,9 @@ function createReadAloud(context, deps) {
     const settings = deps.settings();
     return settings.engine === "azure" ? `Speaks with the Azure voice ${settings.voice}.` : "Speaks with the browser voice (lower quality).";
   }
-  function toggleReadReplies(event) {
-    storeReadReplies(!readRepliesOn());
-    const on = readRepliesOn();
+  function toggleSwitch(key, event) {
+    storeSwitch(key, !switchOn(key));
+    const on = switchOn(key);
     const target = event.currentTarget;
     if (target instanceof HTMLElement) {
       target.setAttribute("aria-checked", String(on));
@@ -1985,7 +2069,9 @@ function createReadAloud(context, deps) {
           <button type="button" aria-label="Close" title="Close" style="display:inline-grid;place-items:center;min-width:44px;min-height:44px;border:0;background:none;color:inherit;cursor:pointer" @click=${close}>${ui.renderCloseIcon?.() ?? "Close"}</button>
         </div>
         <p style=${NOTE_STYLE}>${engineLabel()}</p>
-        ${context.sessions === void 0 ? html`<p style=${NOTE_STYLE}>Reading replies as they end needs a newer PI WEB.</p>` : html`<button type="button" role="switch" aria-checked=${String(on)} style=${ROW_STYLE} @click=${toggleReadReplies}>
+        ${context.sessions === void 0 ? html`<p style=${NOTE_STYLE}>Reading replies as they end needs a newer PI WEB.</p>` : html`<button type="button" role="switch" aria-checked=${String(on)} style=${ROW_STYLE} @click=${(event) => {
+        toggleSwitch(READ_REPLIES_KEY, event);
+      }}>
               <span>Read replies aloud</span><span data-switch-state>${on ? "On" : "Off"}</span>
             </button>
             <p style=${NOTE_STYLE}>Each reply that ends while this page is on screen, on this device only.</p>`}
@@ -1998,6 +2084,12 @@ function createReadAloud(context, deps) {
         conversation.start(composerContext, scope, cwd);
       }}>Start conversation</button>
             <p style=${NOTE_STYLE}>A model reports each reply and talks it over with you; what you agree on becomes the draft, and you send it.</p>`}
+        ${scope === void 0 || !conversation.offered() || !handsFreeOfferedHere() ? null : html`<button type="button" role="switch" aria-checked=${String(switchOn(HANDS_FREE_KEY))} style=${ROW_STYLE} @click=${(event) => {
+        toggleSwitch(HANDS_FREE_KEY, event);
+      }}>
+              <span>Hands-free conversation</span><span data-switch-state>${switchOn(HANDS_FREE_KEY) ? "On" : "Off"}</span>
+            </button>
+            <p style=${NOTE_STYLE}>The microphone stays open while Voice speaks, so you can cut in by voice, and listens again after it; on this device only.</p>`}
       </div>`
     });
   }

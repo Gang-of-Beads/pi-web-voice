@@ -107,7 +107,7 @@ Without an `azureSpeech` block the browser's own voice reads, and the dialog say
 1. When a run ends (or at once, if the agent is idle), the model summarises the reply aloud in two to four sentences, in the language you last spoke, else the reply's, and ends with the reply's open question if it has one. It reports only what the reply says.
 2. While the mode is on, the Voice button is **Talk**: tap it, speak, and tap **Done talking** (a recorded clip also ends by itself when you stop speaking). The microphone is closed while Voice speaks; tapping Talk while it speaks stops it and listens.
 3. When you tell it what the agent should do, it writes that as the draft and asks whether to send it. A draft you typed yourself is never overwritten: Voice says so, and a tap on Voice replaces it with the proposal.
-4. Press **Send** as usual. The next reply is reported the same way.
+4. Press **Send** as usual, or tap **Talk** and say one of the fixed phrases "发送", "发吧", "确认", "send", "send it" or "yes, send" (nothing else counts, and the model is not asked). Voice then presses Send for the draft on screen, with any changes you made; the message's details say "Sent with Voice". It never sends a proposal that did not go into the draft, and on a PI WEB without this it says "Tap Send to send it". The next reply is reported the same way.
 
 The action palette's **Voice conversation** shows what was said and **End conversation**. The conversation is kept only in this page: leaving the session or ending it drops it.
 
@@ -131,6 +131,12 @@ Grant Voice a model in the machine's config, next to `settings` (a cheap model w
 | `models` | The models Voice may call on this machine (PI WEB's model grant). Without it there is no conversation: the status line says "Conversation needs a model granted to Voice in config". |
 | `settings.conversation.model` | Which granted model talks. Default: the first one in `models`. |
 | `settings.conversation.reasoning` | `off` (default), `minimal` or `low`. Anything else is refused, and the plugin's card says so. |
+
+### Hands-free
+
+A **Hands-free conversation** switch (per device, off by default) keeps the microphone open while Voice speaks, so you can cut in by voice, and listens again when it stops. It relies on the browser's echo cancellation keeping Voice's own speech out of the microphone, and on a phone opening the microphone can move speech to the earpiece, so the switch appears only on device classes that have passed a device test. None has yet; the classes are desktop, Android and iOS (iPadOS counts as iOS), listed in `HANDS_FREE_PASSED_DEVICE_CLASSES` (`src/lib/handsFree.ts`).
+
+To pass a class, use a real device of that class with a local build that adds the class to that list: Voice's speech at normal volume must not trigger listening by itself for a whole brief (try loudspeaker and headphones); saying something while it speaks must stop it and be transcribed; speech must stay on the loudspeaker at normal volume with the microphone open; and locking the screen or switching apps must pause the conversation without it resuming by itself.
 
 When a step fails, the status line says which and why: the model's refusal (no login on this machine, an unknown model, busy) or its error in its own words, a transcript that cannot be read, dictation, or speech. A run that was stopped, interrupted or failed while Voice waited is announced in one fixed line, without the model.
 
@@ -168,7 +174,7 @@ Voice sends your audio only to the services you configure, and only while you di
 - **Recorded clips** are uploaded from the page to `settings.endpoint`, with `Authorization: Bearer <token>` when an `azureSpeech` block is set.
 - **Reading aloud** sends the words being read from the page to `https://<region>.tts.speech.microsoft.com` with the same token, and only while it reads. The page asks the server part for the last reply's words through the plugin's `reply.latest` operation. With the browser's own voice, the words stay on the device (some systems' voices are online services of their own).
 - **Conversation mode** sends what you say to the speech-to-text service, as dictation does. The server part sends the session's last instruction, final reply, the conversation since that reply and the draft to the model granted to Voice, through PI WEB's own model logins on that machine; the page never sees a key. The conversation itself stays in the page.
-- **Read replies aloud** is stored in this browser's local storage (`pi-web-voice.read-replies`).
+- **Read replies aloud** and **Hands-free conversation** are stored in this browser's local storage (`pi-web-voice.read-replies`, `pi-web-voice.hands-free`).
 - **Tokens.** The server part runs in the PI WEB session daemon, keeps the key, and exchanges it for a ten-minute token at `https://<resource>.cognitiveservices.azure.com/sts/v1.0/issueToken`, or `https://<region>.api.cognitive.microsoft.com/sts/v1.0/issueToken` without a `resource`. The page asks for a token through the plugin's `speech.token` operation.
 - **On disk.** The key sits in PI WEB's config file in plaintext; `serverSettings` keeps it from browsers, not from the machine.
 
