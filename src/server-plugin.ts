@@ -14,7 +14,7 @@ import { parseConversationSettings, type ConversationSettings } from "./voiceSet
  * key, which could be used for anything and would be readable by anyone who
  * opened the developer tools. The key stays here and the page gets a token
  * that expires, for the live socket and the whole-clip upload alike:
- * `speech.token` for Azure Speech, `speech.streamToken` for an OpenAI
+ * `speech.token` for Azure Speech, `speech.stream-token` for an OpenAI
  * Realtime compatible service or Deepgram (server/streamingToken.ts).
  *
  * Unconfigured is a state, not a failure: the operation says the feature is
@@ -97,7 +97,7 @@ const plugin: PiWebServerPlugin = {
           const token = await service.issue(source.config);
           return { configured: true, token, region: source.config.region, expiresInSeconds: 540 };
         },
-        "speech.streamToken": async (): Promise<JsonValue> => {
+        "speech.stream-token": async (): Promise<JsonValue> => {
           if (streamingSource.kind === "missing") return { configured: false, reason: streamingSource.message };
           if (streamingSource.kind === "not-minted") return { configured: false, reason: "This machine mints no streaming token: its live transcription is Azure Speech or not configured." };
           return { configured: true, protocol: streamingSource.config.protocol, token: await streamingTokens.issue(streamingSource.config) };

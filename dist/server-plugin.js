@@ -502,7 +502,7 @@ var plugin = {
           const token = await service.issue(source.config);
           return { configured: true, token, region: source.config.region, expiresInSeconds: 540 };
         },
-        "speech.streamToken": async () => {
+        "speech.stream-token": async () => {
           if (streamingSource.kind === "missing") return { configured: false, reason: streamingSource.message };
           if (streamingSource.kind === "not-minted") return { configured: false, reason: "This machine mints no streaming token: its live transcription is Azure Speech or not configured." };
           return { configured: true, protocol: streamingSource.config.protocol, token: await streamingTokens.issue(streamingSource.config) };

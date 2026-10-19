@@ -347,8 +347,8 @@ var SPEECH_SOCKET_CLIENTS = {
 };
 var SPEECH_TOKEN_OPERATIONS = {
   "azure-speech": "speech.token",
-  "openai-realtime": "speech.streamToken",
-  deepgram: "speech.streamToken"
+  "openai-realtime": "speech.stream-token",
+  deepgram: "speech.stream-token"
 };
 
 // src/lib/liveDictation.ts

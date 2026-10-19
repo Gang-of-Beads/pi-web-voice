@@ -109,8 +109,8 @@ export const SPEECH_SOCKET_CLIENTS: Readonly<Record<SpeechStreamProtocol, Speech
 };
 
 /** The plugin operation that mints each protocol's token: Azure's ten-minute token, or a token the server half gets from the configured service. */
-export const SPEECH_TOKEN_OPERATIONS: Readonly<Record<SpeechStreamProtocol, "speech.token" | "speech.streamToken">> = {
+export const SPEECH_TOKEN_OPERATIONS: Readonly<Record<SpeechStreamProtocol, "speech.token" | "speech.stream-token">> = {
   "azure-speech": "speech.token",
-  "openai-realtime": "speech.streamToken",
-  deepgram: "speech.streamToken",
+  "openai-realtime": "speech.stream-token",
+  deepgram: "speech.stream-token",
 };

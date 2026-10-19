@@ -15,7 +15,7 @@
  *
  * The socket connects from the page for latency, so it takes a short-lived
  * token minted by this plugin's server half rather than an API key, which must
- * never reach a browser (`speech.token` for Azure Speech, `speech.streamToken`
+ * never reach a browser (`speech.token` for Azure Speech, `speech.stream-token`
  * for OpenAI Realtime and Deepgram, whose key is
  * `serverSettings.streaming.key`). `browser` is accepted so an install that
  * names it is told why it does not stream. A `tokenEndpoint` key is ignored.
