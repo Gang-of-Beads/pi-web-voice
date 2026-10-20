@@ -357,6 +357,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
       redrawPage = () => { panel.host.requestRender(); };
       ownMachineId ??= panel.machine.id;
       const { scope, cwd } = pageScope(panel);
+      if (scope !== undefined && panel.composer !== undefined) composers.notePage(scope, panel.composer);
       const conversationView = pageConversation(scope);
       const view: VoicePageView = {
         sessionOnScreen: scope !== undefined,

@@ -2158,6 +2158,7 @@ function scopeKey2(composer) {
   return machineId === void 0 || sessionId === void 0 ? void 0 : JSON.stringify([machineId, sessionId]);
 }
 function createSessionComposers() {
+  const pages = /* @__PURE__ */ new Map();
   const newest = /* @__PURE__ */ new Map();
   let drawn;
   return {
@@ -2166,9 +2167,26 @@ function createSessionComposers() {
       const key = scopeKey2(composer);
       if (key !== void 0 && composer.signal?.aborted !== true) newest.set(key, composer);
     },
+    notePage: (scope, composer) => {
+      const key = scopeKey2(scope);
+      if (key !== void 0) pages.set(key, composer);
+    },
     forSession: (scope) => {
       const key = scopeKey2(scope);
-      if (key === void 0 || !newest.has(key)) return void 0;
+      if (key === void 0) return void 0;
+      if (pages.has(key)) {
+        const page = () => pages.get(key);
+        return {
+          get draft() {
+            return page()?.draft() ?? "";
+          },
+          replaceDraft: (text) => {
+            page()?.setDraft(text);
+          },
+          send: () => page()?.send() ?? Promise.resolve("left")
+        };
+      }
+      if (!newest.has(key)) return void 0;
       const current = () => newest.get(key);
       return {
         get draft() {
@@ -2183,7 +2201,7 @@ function createSessionComposers() {
       };
     },
     redraw: () => {
-      drawn?.requestUpdate();
+      if (pages.size === 0) drawn?.requestUpdate();
     }
   };
 }
@@ -2459,6 +2477,7 @@ function createReadAloud(context, deps) {
       };
       ownMachineId ??= panel.machine.id;
       const { scope, cwd } = pageScope(panel);
+      if (scope !== void 0 && panel.composer !== void 0) composers.notePage(scope, panel.composer);
       const conversationView = pageConversation(scope);
       const view = {
         sessionOnScreen: scope !== void 0,
