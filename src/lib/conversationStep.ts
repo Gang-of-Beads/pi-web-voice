@@ -80,8 +80,8 @@ export type ConversationEvent =
   | { readonly kind: "use-proposal" }
   /** The composer sent the draft (after a spoken yes or `send_draft`). */
   | { readonly kind: "sent" }
-  /** The composer did not send it (left, empty, not stored); the line says why. */
-  | { readonly kind: "send-refused" }
+  /** The composer did not send it (left, empty, not stored, a command); the line says why, and `spoken` whether it is said aloud. */
+  | { readonly kind: "send-refused"; readonly spoken: boolean }
   | { readonly kind: "page-hidden" }
   | { readonly kind: "page-visible" }
   /** The session was left, or the reader ended the conversation (End on the page). */
@@ -104,6 +104,7 @@ export type ConversationEffect =
   | "send"
   | "say-sent"
   | "say-tap-send"
+  | "say-not-sent"
   | "report-nothing"
   | "pause"
   | "say-resumed"
@@ -142,7 +143,8 @@ const HEARING: readonly ConversationState[] = ["listening", "waiting-for-agent",
  * | listening, waiting-for-agent, briefing, thinking, confirming, failed, speaking | utterance | thinking | ask-aux (stops speech, supersedes an answer on its way) |
  * | confirming, proposal kept out | use-proposal | confirming | write-kept-proposal |
  * | sending | sent | waiting-for-agent | say-sent |
- * | sending | send-refused | failed | report-failure |
+ * | sending | send-refused, said aloud (a command) | speaking | say-not-sent |
+ * | sending | send-refused otherwise | failed | report-failure |
  * | thinking | aux-answered speak | speaking | speak-answer |
  * | thinking | aux-answered propose | confirming | propose (writes the draft, or keeps it out) |
  * | thinking | aux-answered send | sending / speaking without `send()` | send / say-tap-send |
@@ -191,7 +193,8 @@ export function conversationStep(situation: ConversationSituation, event: Conver
     case "sent":
       return state === "sending" ? { next: "waiting-for-agent", effect: "say-sent" } : STAY(state);
     case "send-refused":
-      return state === "sending" ? { next: "failed", effect: "report-failure" } : STAY(state);
+      if (state !== "sending") return STAY(state);
+      return event.spoken ? { next: "speaking", effect: "say-not-sent" } : { next: "failed", effect: "report-failure" };
     case "utterance":
       if (!HEARING.includes(state)) return STAY(state);
       if (event.spokenYes && state === "confirming" && situation.proposal === "in-draft") {

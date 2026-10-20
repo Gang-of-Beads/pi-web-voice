@@ -138,6 +138,8 @@ interface StepPayload {
   readonly line?: ComposerStatusLine;
   /** The draft the composer was asked to send. */
   readonly sent?: string;
+  /** A fixed line said after the model's words. */
+  readonly spoken?: string;
   /** The failure is the microphone's own (or its token or socket): it stays closed. */
   readonly micFailed?: boolean;
 }
@@ -152,6 +154,7 @@ const SPOKEN: Readonly<Record<SpeechLanguage, {
   notSent: string;
   sent: string;
   tapSend: string;
+  commandNotSent: string;
 }>> = {
   zh: {
     runEnded: { stopped: "这次运行被停止了。", interrupted: "这次运行被打断了。", unknown: "不知道这次运行是怎么结束的。" },
@@ -159,6 +162,7 @@ const SPOKEN: Readonly<Record<SpeechLanguage, {
     notSent: "所以我没有发送。",
     sent: "已发送。",
     tapSend: "点发送按钮发送。",
+    commandNotSent: "你的草稿以命令开头，所以我没有发送。",
   },
   en: {
     runEnded: { stopped: "The run was stopped.", interrupted: "The run was interrupted.", unknown: "Could not tell how the run ended." },
@@ -166,6 +170,7 @@ const SPOKEN: Readonly<Record<SpeechLanguage, {
     notSent: "So I sent nothing.",
     sent: "Sent.",
     tapSend: "Tap Send to send it.",
+    commandNotSent: "Your draft starts with a command, so I did not send it.",
   },
 };
 
@@ -187,11 +192,18 @@ const RESUMED_LINE = info("Resumed; listening");
 const DICTATING_LINE = info("Listening paused while you dictate");
 const CLOSED_LINE = problem("Could not hear you: the speech service keeps closing the connection");
 
+/** Why a send did not go: its status line, and the fixed line said aloud (a `SPOKEN` key) where the reader should hear it. */
+interface SendRefusal {
+  readonly line: ComposerStatusLine;
+  readonly spoken?: "commandNotSent";
+}
+
 /** What the composer's `send()` answered, when it did not send; a value newer than this plugin is "not sent". */
-const SEND_REFUSALS: Readonly<Record<string, ComposerStatusLine>> = {
-  left: problem("You left this session; nothing was sent"),
-  empty: problem("The draft is empty; nothing was sent"),
-  "not-stored": problem("This browser could not store the message; it is still in the composer"),
+const SEND_REFUSALS: Readonly<Record<string, SendRefusal>> = {
+  left: { line: problem("You left this session; nothing was sent") },
+  empty: { line: problem("The draft is empty; nothing was sent") },
+  "not-stored": { line: problem("This browser could not store the message; it is still in the composer") },
+  command: { line: problem(SPOKEN.en.commandNotSent), spoken: "commandNotSent" },
 };
 const NOT_SENT_LINE = problem("The message was not sent");
 
@@ -470,9 +482,14 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     c.situation = { ...c.situation, proposal: "in-draft" };
   }
 
-  function refuseSend(c: ActiveConversation, line: ComposerStatusLine): void {
-    c.toolOutcomes.push(TOOL_OUTCOMES.refused(line));
-    step(c, { kind: "send-refused" }, { line });
+  /** A refusal said aloud keeps the model's words of that answer to say first. */
+  function refuseSend(c: ActiveConversation, refusal: SendRefusal, answer: StepPayload["answer"]): void {
+    c.toolOutcomes.push(TOOL_OUTCOMES.refused(refusal.line));
+    if (refusal.spoken === undefined) {
+      step(c, { kind: "send-refused", spoken: false }, { line: refusal.line });
+      return;
+    }
+    step(c, { kind: "send-refused", spoken: true }, { line: refusal.line, spoken: SPOKEN[language(c)][refusal.spoken], ...(answer === undefined ? {} : { answer }) });
   }
 
   /** `set_draft`: write the draft, or keep it out when the reader's own text is there; the model's words become its turn. */
@@ -495,9 +512,9 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     }
     send().then((result) => {
       if (result === "sent") step(c, { kind: "sent" }, { sent, ...(payload.answer === undefined ? {} : { answer: payload.answer }) });
-      else refuseSend(c, SEND_REFUSALS[result] ?? NOT_SENT_LINE);
+      else refuseSend(c, SEND_REFUSALS[result] ?? { line: NOT_SENT_LINE }, payload.answer);
     }, (error: unknown) => {
-      refuseSend(c, problem(`The message was not sent: ${describeError(error)}`));
+      refuseSend(c, { line: problem(`The message was not sent: ${describeError(error)}`) }, payload.answer);
     });
   }
 
@@ -566,6 +583,10 @@ export function createConversation(context: PluginActivationContext, deps: Conve
       addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
       c.toolOutcomes.push(TOOL_OUTCOMES.noSend);
       speak(c, spokenWith(payload, SPOKEN[language(c)].tapSend));
+    },
+    "say-not-sent": (c, payload) => {
+      speak(c, spokenWith(payload, payload.spoken ?? ""));
+      c.note = payload.line;
     },
     "report-nothing": (c) => { c.note = NOTHING_LINE; },
     pause: (c) => {

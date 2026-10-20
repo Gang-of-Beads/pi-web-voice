@@ -1013,7 +1013,8 @@ function conversationStep(situation, event) {
     case "sent":
       return state === "sending" ? { next: "waiting-for-agent", effect: "say-sent" } : STAY(state);
     case "send-refused":
-      return state === "sending" ? { next: "failed", effect: "report-failure" } : STAY(state);
+      if (state !== "sending") return STAY(state);
+      return event.spoken ? { next: "speaking", effect: "say-not-sent" } : { next: "failed", effect: "report-failure" };
     case "utterance":
       if (!HEARING.includes(state)) return STAY(state);
       if (event.spokenYes && state === "confirming" && situation.proposal === "in-draft") {
@@ -1391,14 +1392,16 @@ var SPOKEN = {
     draftKept: "\u4F60\u7684\u8349\u7A3F\u91CC\u6709\u4F60\u81EA\u5DF1\u5199\u7684\u5185\u5BB9\uFF0C\u6211\u5C31\u6CA1\u52A8\u5B83\u3002",
     notSent: "\u6240\u4EE5\u6211\u6CA1\u6709\u53D1\u9001\u3002",
     sent: "\u5DF2\u53D1\u9001\u3002",
-    tapSend: "\u70B9\u53D1\u9001\u6309\u94AE\u53D1\u9001\u3002"
+    tapSend: "\u70B9\u53D1\u9001\u6309\u94AE\u53D1\u9001\u3002",
+    commandNotSent: "\u4F60\u7684\u8349\u7A3F\u4EE5\u547D\u4EE4\u5F00\u5934\uFF0C\u6240\u4EE5\u6211\u6CA1\u6709\u53D1\u9001\u3002"
   },
   en: {
     runEnded: { stopped: "The run was stopped.", interrupted: "The run was interrupted.", unknown: "Could not tell how the run ended." },
     draftKept: "Your draft has your own text, so I left it as it is.",
     notSent: "So I sent nothing.",
     sent: "Sent.",
-    tapSend: "Tap Send to send it."
+    tapSend: "Tap Send to send it.",
+    commandNotSent: "Your draft starts with a command, so I did not send it."
   }
 };
 var QUICK_CLOSE_MS = 3e3;
@@ -1415,9 +1418,10 @@ var RESUMED_LINE = info("Resumed; listening");
 var DICTATING_LINE = info("Listening paused while you dictate");
 var CLOSED_LINE = problem("Could not hear you: the speech service keeps closing the connection");
 var SEND_REFUSALS = {
-  left: problem("You left this session; nothing was sent"),
-  empty: problem("The draft is empty; nothing was sent"),
-  "not-stored": problem("This browser could not store the message; it is still in the composer")
+  left: { line: problem("You left this session; nothing was sent") },
+  empty: { line: problem("The draft is empty; nothing was sent") },
+  "not-stored": { line: problem("This browser could not store the message; it is still in the composer") },
+  command: { line: problem(SPOKEN.en.commandNotSent), spoken: "commandNotSent" }
 };
 var NOT_SENT_LINE = problem("The message was not sent");
 var REFUSALS = {
@@ -1644,9 +1648,13 @@ function createConversation(context, deps) {
     c.log.push({ kind: "draft-written", text: words });
     c.situation = { ...c.situation, proposal: "in-draft" };
   }
-  function refuseSend(c, line) {
-    c.toolOutcomes.push(TOOL_OUTCOMES.refused(line));
-    step(c, { kind: "send-refused" }, { line });
+  function refuseSend(c, refusal, answer) {
+    c.toolOutcomes.push(TOOL_OUTCOMES.refused(refusal.line));
+    if (refusal.spoken === void 0) {
+      step(c, { kind: "send-refused", spoken: false }, { line: refusal.line });
+      return;
+    }
+    step(c, { kind: "send-refused", spoken: true }, { line: refusal.line, spoken: SPOKEN[language(c)][refusal.spoken], ...answer === void 0 ? {} : { answer } });
   }
   function placeProposal(c, payload) {
     const words = payload.answer?.draft ?? "";
@@ -1665,9 +1673,9 @@ function createConversation(context, deps) {
     }
     send().then((result) => {
       if (result === "sent") step(c, { kind: "sent" }, { sent, ...payload.answer === void 0 ? {} : { answer: payload.answer } });
-      else refuseSend(c, SEND_REFUSALS[result] ?? NOT_SENT_LINE);
+      else refuseSend(c, SEND_REFUSALS[result] ?? { line: NOT_SENT_LINE }, payload.answer);
     }, (error) => {
-      refuseSend(c, problem(`The message was not sent: ${describeError(error)}`));
+      refuseSend(c, { line: problem(`The message was not sent: ${describeError(error)}`) }, payload.answer);
     });
   }
   function spokenWith(payload, ...lines) {
@@ -1737,6 +1745,10 @@ function createConversation(context, deps) {
       addTurn(c, { role: "voice", text: payload.answer?.speak ?? "" });
       c.toolOutcomes.push(TOOL_OUTCOMES.noSend);
       speak(c, spokenWith(payload, SPOKEN[language(c)].tapSend));
+    },
+    "say-not-sent": (c, payload) => {
+      speak(c, spokenWith(payload, payload.spoken ?? ""));
+      c.note = payload.line;
     },
     "report-nothing": (c) => {
       c.note = NOTHING_LINE;
