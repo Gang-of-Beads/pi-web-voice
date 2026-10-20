@@ -304,7 +304,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     run: (row) => {
       engine()?.unlock();
       if (player.isReading(rowScope(row), rowSource(row))) {
-        player.voiceTapped();
+        player.stopRequested();
         return;
       }
       const text = row.text;
@@ -382,7 +382,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
           if (scope === undefined || composer === undefined) return;
           conversation.start(composer, scope, cwd);
         },
-        stopReading: () => { player.voiceTapped(); },
+        stopReading: () => { player.stopRequested(); },
         end: () => { conversation.end(scope); },
         stopSpeaking: () => { conversation.stopSpeaking(scope); },
         useProposal: () => { conversation.useProposal(scope); },

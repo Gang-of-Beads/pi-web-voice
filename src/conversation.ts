@@ -395,7 +395,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
 
   function stopSpeech(c: ActiveConversation): void {
     c.speechGeneration += 1;
-    if (deps.player.isReading(c.scope, CONVERSATION_SOURCE)) deps.player.voiceTapped();
+    if (deps.player.isReading(c.scope, CONVERSATION_SOURCE)) deps.player.stopRequested();
   }
 
   function speak(c: ActiveConversation, text: string): void {

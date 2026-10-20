@@ -16,7 +16,7 @@ export type PlaybackEvent =
   | { readonly kind: "run-stopped"; readonly playingSession: boolean }
   | { readonly kind: "newer-reply" }
   | { readonly kind: "mic-opened" }
-  | { readonly kind: "voice-tapped" }
+  | { readonly kind: "stop-requested" }
   | { readonly kind: "session-left"; readonly playingSession: boolean }
   | { readonly kind: "page-hidden" }
   | { readonly kind: "chunk-failed" };
@@ -51,7 +51,7 @@ export function playbackStep(event: PlaybackEvent, presence: PlaybackPresence): 
       return event.playingSession ? "stop-and-clear" : "ignore";
     case "run-stopped":
       return reading && event.playingSession ? "stop-and-clear" : "ignore";
-    case "voice-tapped":
+    case "stop-requested":
       return "stop-and-clear";
     case "mic-opened":
       return reading ? "stop-and-clear" : "ignore";

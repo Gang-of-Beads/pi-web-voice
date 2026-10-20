@@ -1078,7 +1078,7 @@ function playbackStep(event, presence) {
       return event.playingSession ? "stop-and-clear" : "ignore";
     case "run-stopped":
       return reading && event.playingSession ? "stop-and-clear" : "ignore";
-    case "voice-tapped":
+    case "stop-requested":
       return "stop-and-clear";
     case "mic-opened":
       return reading ? "stop-and-clear" : "ignore";
@@ -1290,8 +1290,8 @@ var ReadAloudPlayer = class {
   micOpened() {
     this.step({ kind: "mic-opened" });
   }
-  voiceTapped() {
-    this.step({ kind: "voice-tapped" });
+  stopRequested() {
+    this.step({ kind: "stop-requested" });
   }
   pageHidden() {
     this.step({ kind: "page-hidden" });
@@ -1565,7 +1565,7 @@ function createConversation(context, deps) {
   }
   function stopSpeech(c) {
     c.speechGeneration += 1;
-    if (deps.player.isReading(c.scope, CONVERSATION_SOURCE)) deps.player.voiceTapped();
+    if (deps.player.isReading(c.scope, CONVERSATION_SOURCE)) deps.player.stopRequested();
   }
   function speak(c, text) {
     c.speechGeneration += 1;
@@ -2437,7 +2437,7 @@ function createReadAloud(context, deps) {
     run: (row) => {
       engine()?.unlock();
       if (player.isReading(rowScope(row), rowSource(row))) {
-        player.voiceTapped();
+        player.stopRequested();
         return;
       }
       const text = row.text;
@@ -2518,7 +2518,7 @@ function createReadAloud(context, deps) {
           conversation.start(composer, scope, cwd);
         },
         stopReading: () => {
-          player.voiceTapped();
+          player.stopRequested();
         },
         end: () => {
           conversation.end(scope);

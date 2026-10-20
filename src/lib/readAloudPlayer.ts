@@ -130,8 +130,8 @@ export class ReadAloudPlayer {
     this.step({ kind: "mic-opened" });
   }
 
-  voiceTapped(): void {
-    this.step({ kind: "voice-tapped" });
+  stopRequested(): void {
+    this.step({ kind: "stop-requested" });
   }
 
   pageHidden(): void {
