@@ -158,7 +158,7 @@ export function renderVoicePage(html: HtmlTemplateTag, ui: PluginHostUi | undefi
               : button({ label: "Start conversation", primary: true, disabled: !view.conversation.canStart, run: actions.start })}</div>
             ${view.conversation.kind === "off" && view.conversation.why !== undefined ? html`<p class="note">${view.conversation.why}</p>` : null}
             ${view.conversation.kind === "on" && view.conversation.state !== undefined ? statusLine(view.conversation.state) : null}
-            <p class="note">${ASSISTANT_LABEL} tells you what it did when a reply ends and talks it over with you; what you agree on becomes the draft. While the conversation is on, the microphone listens all the time; the speaker button in the composer ends it.</p>`}
+            <p class="note">${ASSISTANT_LABEL} tells you what it did when a reply ends and talks it over with you; what you agree on becomes the draft. While the conversation is on, the microphone listens all the time, except while you dictate.</p>`}
       </section>
       <section>
         <h2>Preview</h2>

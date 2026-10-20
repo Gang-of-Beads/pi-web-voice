@@ -1,8 +1,9 @@
-import type { ComposerRuntimeContext, ComposerStatusLine, ContributionPresentation, PluginActivationContext, SessionRunOutcome } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
-import { conversationStep, isSpokenYes, micWanted, proposalPlacement, type AuxAction, type ConversationEffect, type ConversationEvent, type ConversationSituation, type ConversationState, type Duplex, type ProposalPlace, type SendMode } from "./lib/conversationStep.js";
+import type { ComposerStatusLine, PluginActivationContext, SessionRunOutcome } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
+import { conversationStep, isSpokenYes, micWanted, proposalPlacement, type AuxAction, type ConversationEffect, type ConversationEvent, type ConversationSituation, type Duplex, type ProposalPlace, type SendMode } from "./lib/conversationStep.js";
 import { sameScope, type ReadAloudPlayer, type ReadingSource, type SpeechScope } from "./lib/readAloudPlayer.js";
 import { runFailedSentence, speechLanguage, type SpeechLanguage } from "./lib/speakableText.js";
 import type { ConversationTurn } from "./server/conversation.js";
+import type { SessionComposer } from "./sessionComposer.js";
 
 /**
  * Conversation mode, the page half. While it is on, the microphone streams to
@@ -20,7 +21,8 @@ import type { ConversationTurn } from "./server/conversation.js";
  * wrote or sent (the Voice page's preview) live only in this page while the
  * mode is on: leaving the session or ending the mode drops them; closing the
  * Voice page does not. Every event goes through `conversationStep`; each
- * effect has one executor here.
+ * effect has one executor here. Its state, words heard and failures show only
+ * on the Voice page; while Dictate holds the microphone it does not listen.
  */
 
 /** Who the conversation's own words belong to, wherever they are shown: the assistant itself, one persona. */
@@ -52,9 +54,7 @@ export interface Conversation {
   /** Whether this page can hold a conversation at all (the host's members and live transcription to listen with). */
   offered(): boolean;
   isOn(scope: SpeechScope | undefined): boolean;
-  /** A conversation is on for any session: the microphone is its alone. */
-  running(): boolean;
-  start(composer: ComposerRuntimeContext, scope: SpeechScope, cwd: string | undefined): void;
+  start(composer: SessionComposer, scope: SpeechScope, cwd: string | undefined): void;
   end(scope: SpeechScope | undefined): void;
   /** The preview of the conversation on this session, oldest first; undefined when none is on. */
   log(scope: SpeechScope | undefined): readonly ConversationLogEntry[] | undefined;
@@ -66,9 +66,8 @@ export interface Conversation {
   duplexChanged(): void;
   /** What the Voice page offers besides End: Stop speaking while it speaks, Use pi's draft while a proposal is kept out. */
   controls(scope: SpeechScope | undefined): { readonly speaking: boolean; readonly keptOut: boolean } | undefined;
-  /** Keep the newest composer context for the conversation's session (its draft, its write paths). */
-  noteComposer(composer: ComposerRuntimeContext): void;
-  presentation(scope: SpeechScope | undefined): ContributionPresentation | undefined;
+  /** Dictate holds the microphone (true) or let it go: only one recogniser runs, so listening pauses meanwhile. */
+  dictationHoldsMic(holds: boolean): void;
   status(scope: SpeechScope | undefined): ComposerStatusLine | undefined;
   runStarted(scope: SpeechScope): void;
   runEnded(scope: SpeechScope, outcome: SessionRunOutcome): void;
@@ -100,7 +99,7 @@ export interface ConversationDeps {
 interface ActiveConversation {
   readonly scope: SpeechScope;
   readonly cwd: string | undefined;
-  composer: ComposerRuntimeContext;
+  readonly composer: SessionComposer;
   situation: ConversationSituation;
   /** Every turn while the mode is on. */
   readonly turns: ConversationTurn[];
@@ -185,6 +184,7 @@ const NO_GRANT_LINE = problem("Conversation needs a model granted in config (plu
 const NO_CWD_LINE = problem("Cannot read this session's reply here");
 const NOTHING_LINE = info("Nothing to report yet; listening");
 const RESUMED_LINE = info("Resumed; listening");
+const DICTATING_LINE = info("Listening paused while you dictate");
 const CLOSED_LINE = problem("Could not hear you: the speech service keeps closing the connection");
 
 /** What the composer's `send()` answered, when it did not send; a value newer than this plugin is "not sent". */
@@ -331,25 +331,6 @@ function scopeKey(scope: SpeechScope): string {
   return JSON.stringify([scope.machineId, scope.sessionId]);
 }
 
-function composerScope(composer: Pick<ComposerRuntimeContext, "machineId" | "sessionId">): SpeechScope | undefined {
-  const { machineId, sessionId } = composer;
-  return machineId === undefined || sessionId === undefined ? undefined : { machineId, sessionId };
-}
-
-/** The word the Voice control's title starts with while the conversation is on. */
-const PRESENTATION_WORDS: Readonly<Record<ConversationState, string>> = {
-  off: "Listening…",
-  listening: "Listening…",
-  "waiting-for-agent": "Listening…",
-  briefing: "Thinking…",
-  speaking: "Speaking…",
-  thinking: "Thinking…",
-  confirming: "Listening…",
-  sending: "Sending…",
-  paused: "Paused…",
-  failed: "Listening…",
-};
-
 function excerpt(text: string): string {
   return text.length > MAX_STATUS_CHARS ? `${text.slice(0, MAX_STATUS_CHARS)}…` : text;
 }
@@ -361,6 +342,8 @@ function pageVisible(): boolean {
 export function createConversation(context: PluginActivationContext, deps: ConversationDeps): Conversation {
   let active: ActiveConversation | undefined;
   const runs = new Set<string>();
+  /** Dictate holds the microphone: the conversation's listener stays closed until it lets go. */
+  let dictating = false;
 
   function describeError(error: unknown): string {
     return context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error));
@@ -610,7 +593,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
   };
 
   function syncMic(c: ActiveConversation): void {
-    const wanted = active === c && micWanted(c.situation.state, deps.duplex(), c.micBroken);
+    const wanted = active === c && !dictating && micWanted(c.situation.state, deps.duplex(), c.micBroken);
     if (wanted && c.listener === undefined) openMic(c);
     else if (!wanted && c.listener !== undefined) closeMic(c);
   }
@@ -663,6 +646,7 @@ export function createConversation(context: PluginActivationContext, deps: Conve
   }
 
   function statusLine(c: ActiveConversation): ComposerStatusLine {
+    if (dictating && c.situation.state !== "failed" && micWanted(c.situation.state, deps.duplex(), c.micBroken)) return DICTATING_LINE;
     if (c.note !== undefined) return c.note;
     const heard = c.listener !== undefined && c.liveText !== "" ? info(`Listening… ${excerpt(c.liveText)}`) : undefined;
     switch (c.situation.state) {
@@ -686,11 +670,6 @@ export function createConversation(context: PluginActivationContext, deps: Conve
     }
   }
 
-  function presentationOf(c: ActiveConversation): ContributionPresentation {
-    const word = c.situation.state === "failed" && c.micBroken ? "Not listening." : PRESENTATION_WORDS[c.situation.state];
-    return { title: `${word} Tap to end the conversation.`, pressed: true };
-  }
-
   const onVisibilityChange = (): void => {
     if (active !== undefined) step(active, { kind: pageVisible() ? "page-visible" : "page-hidden" });
   };
@@ -703,7 +682,6 @@ export function createConversation(context: PluginActivationContext, deps: Conve
   return {
     offered: () => context.callOperation !== undefined && context.ui !== undefined && context.sessions !== undefined && deps.listening.unavailable() === undefined,
     isOn: (scope) => activeFor(scope) !== undefined,
-    running: () => active !== undefined,
     start: (composer, scope, cwd) => {
       deps.unlockSpeech();
       if (active !== undefined) step(active, { kind: "stop" });
@@ -752,13 +730,11 @@ export function createConversation(context: PluginActivationContext, deps: Conve
       const c = activeFor(scope);
       return c === undefined ? undefined : { speaking: c.situation.state === "speaking", keptOut: c.situation.state === "confirming" && c.situation.proposal === "kept-out" };
     },
-    noteComposer: (composer) => {
-      const c = activeFor(composerScope(composer));
-      if (c !== undefined && composer.signal?.aborted !== true) c.composer = composer;
-    },
-    presentation: (scope) => {
-      const c = activeFor(scope);
-      return c === undefined ? undefined : presentationOf(c);
+    dictationHoldsMic: (holds) => {
+      if (dictating === holds) return;
+      dictating = holds;
+      if (active !== undefined) syncMic(active);
+      deps.redraw();
     },
     status: (scope) => {
       const c = activeFor(scope);

@@ -1,6 +1,6 @@
 # pi-web-voice
 
-A [PI WEB](https://github.com/Gang-of-Beads/pi-web) plugin for voice: a **Dictate** button in the composer turns what you say into prompt text, and a **Voice** button reads the agent's replies aloud or talks them over with you.
+A [PI WEB](https://github.com/Gang-of-Beads/pi-web) plugin for voice: a **Dictate** button in the composer turns what you say into prompt text, and the **Voice** page in **Go to** reads the agent's replies aloud or talks them over with you.
 
 - Live dictation streams to Azure Speech, an OpenAI Realtime compatible service or Deepgram, and words appear in the draft while you speak.
 - Without streaming, the clip is recorded and sent to a speech-to-text endpoint when you stop, such as Azure Speech or a Whisper-compatible service.
@@ -85,7 +85,7 @@ The page connects to the socket itself, with a short-lived token the server part
 
 ## Read replies aloud
 
-The **Voice** button (a speaker) sits beside **Dictate**. Tap it to open the **Voice** page (also in **Go to**), which belongs to the session on screen. Its first section, **This device**:
+Open the **Voice** page from **Go to**; it belongs to the session on screen. Dictate is the plugin's only button in the composer. The page's first section, **This device**:
 
 - **Read replies aloud** (off until you turn it on): when a run of the session on screen ends, this device reads its last reply. The choice belongs to this browser; another phone or computer has its own. Only a PI WEB tab that is on screen speaks, and a run another device asked for is not read here.
 - **Read the last reply**: reads the session's last reply now (**Stop reading** while something is read).
@@ -93,7 +93,7 @@ The **Voice** button (a speaker) sits beside **Dictate**. Tap it to open the **V
 
 Each assistant message also has a **Read aloud** button (a speaker, left of Copy) that reads that message; while it reads, the button shows a stop mark and a tap stops it. A reply still being written has no such button yet. Reading another message, or a reply that ends, replaces what was being read.
 
-While something is read, the Voice button shows a stop mark and a tap stops it; the composer's status line says what is going on. The button looks pressed while **Read replies aloud** is on.
+While something is read, the Voice page shows **Stop reading** and a line that says what is going on.
 
 What is read, and what is not:
 
@@ -102,35 +102,35 @@ What is read, and what is not:
 | Completed | Its last reply. |
 | Failed | One line: "The run failed" (in Chinese for a Chinese voice). |
 | Stopped or interrupted | Nothing. |
-| Ended in a way the page could not tell | Nothing; the status line says so and offers the last reply. |
+| Ended in a way the page could not tell | Nothing; the Voice page says so and offers the last reply. |
 
 - A reply is read as sentences: code blocks become "code block omitted", tables "a table with N rows", links their text, and a bare address "a link"; headings, lists and emphasis are read as plain words. Chinese words are used when at least 30 % of the reply's letters are Chinese.
 - A long reply stops after `speech.maxChars` characters, at the end of a sentence, and says the rest is on screen.
-- A run that only used tools has no words to read, and the status line says so; the reply before it is not read instead.
+- A run that only used tools has no words to read, and the Voice page says so; the reply before it is not read instead.
 - Speech stops when a new run starts in that session, when you press Stop, start dictating, leave the session, or the page goes to the background (it does not resume by itself).
-- On a phone, sound can only start after a tap: tap **Voice** once after opening PI WEB.
+- On a phone, sound can only start after a tap: tap **Read the last reply** or **Read aloud** once after opening PI WEB.
 
 | Key | Meaning |
 |---|---|
 | `settings.speech.voice` | The Azure voice. Default `zh-CN-XiaoxiaoNeural`, which also reads English words in a Chinese reply. |
 | `settings.speech.maxChars` | Where a reading stops. Default `700`. |
 
-Without an `azureSpeech` block the browser's own voice reads, and the Voice page says "browser voice (lower quality)". A browser with no voice of its own shows no Voice button.
+Without an `azureSpeech` block the browser's own voice reads, and the Voice page says "browser voice (lower quality)". A browser with no voice of its own shows no Read aloud buttons.
 
 ## Conversation mode
 
 **Start conversation** on the Voice page turns the session on screen into a spoken conversation with the assistant itself, called **pi** there. pi tells you what it did when a reply ends instead of reading it, you answer by voice, and an instruction you agree on is written into the composer as the draft, where you can read and change it before it is sent. It speaks in the first person ("I changed three files…") and writes instructions in your own words. The model behind it only talks; it acts through two tools: writing the draft, and, only in **Auto send**, sending it.
 
 1. When a run ends (or at once, if the session is idle), pi says in two to four sentences what it did and found, in the language you last spoke, else the reply's, and ends with the reply's open question if it has one. It says only what the reply says.
-2. While the conversation is on, the microphone listens all the time through the live transcription service (a `streaming` block is required); there is no button to press per sentence. Your words show on the status line as you speak, and when the service settles a phrase and you then stay silent for `conversation.endSilenceMs` (1.2 s by default), what you said is your turn.
+2. While the conversation is on, the microphone listens all the time through the live transcription service (a `streaming` block is required); there is no button to press per sentence. Your words show on the page's state line as you speak, and when the service settles a phrase and you then stay silent for `conversation.endSilenceMs` (1.2 s by default), what you said is your turn.
 3. When you tell it what to do next, it writes that as the draft and asks whether to send it. A draft you typed yourself is never overwritten: pi says it left it as it is, and **Use pi's draft** on the Voice page replaces it with the proposal. Declining leaves the draft as it is.
 4. Press **Send** as usual, or say one of the fixed phrases "发送", "发吧", "确认", "send", "send it" or "yes, send" (nothing else counts, and the model is not asked). The plugin then presses Send for the draft on screen, with any changes you made; the message's details say "Sent with Voice". It never sends a proposal that did not go into the draft, and on a PI WEB without this it says "Tap Send to send it". The next reply is reported the same way.
 
-The composer's **Voice** button looks pressed while a conversation is on, its title says whether it is listening, speaking or thinking, and a tap ends the conversation. Outside a conversation it opens the Voice page as before. **Dictate** is greyed out while a conversation is on ("Not available during a conversation"), so only one recogniser ever listens; a dictation still running when a conversation starts stops first and keeps what it heard.
+The conversation lives only on the Voice page: its state, the words it hears and every failure show on the page's state line, not in the composer, and **End conversation** ends it. **Dictate** works as always during a conversation; only one recogniser listens at a time, so while you dictate the conversation stops listening and the page says "Listening paused while you dictate", and it listens again when the dictation ends.
 
 The page's **Conversation** section says which model talks ("Model: provider/model-id, reasoning off"), asked from the machine each time the page opens, or why there is none; without a usable model **Start conversation** is disabled. It also shows the state line ("Listening… what you are saying", "Thinking…", "Speaking…"), **End conversation**, **Stop speaking** while pi speaks, and **Use pi's draft** while a proposal is kept out of your own text.
 
-- **Send mode** is this device's choice, **Draft** until you pick another. **Draft**: pi writes the draft and you send it, as above. **Auto send**: pi may also send the draft when it judges you agreed (or write it and send it at once when you ask for both); the plugin presses Send for the draft on screen, pi says "Sent", and the status line shows what went. It never sends text you typed in place of a draft it could not write, and with an empty draft or a PI WEB without the composer's send it says why and sends nothing. The spoken phrases above work in both modes. A change applies from your next words. Auto send needs the model port on the machine; with an older version of this plugin there it is shown greyed out.
+- **Send mode** is this device's choice, **Draft** until you pick another. **Draft**: pi writes the draft and you send it, as above. **Auto send**: pi may also send the draft when it judges you agreed (or write it and send it at once when you ask for both); the plugin presses Send for the draft on screen, pi says "Sent", and the page's state line shows what went. It never sends text you typed in place of a draft it could not write, and with an empty draft or a PI WEB without the composer's send it says why and sends nothing. The spoken phrases above work in both modes. A change applies from your next words. Auto send needs the model port on the machine; with an older version of this plugin there it is shown greyed out.
 - **While pi speaks** is this device's choice too. **Pause listening** (the default): the microphone is closed while pi speaks, so nothing is sent to the transcription service and pi cannot hear itself; it listens again by itself when the speech ends or you press **Stop speaking**. **Keep listening**: the microphone stays open with the browser's echo cancellation and noise suppression on, and your first words stop pi's speech at once and are heard as your turn. It works best with headphones: from a loudspeaker, pi's own voice can reach the microphone and stop it.
 - When the page goes to the background or the screen locks, the conversation pauses and the microphone closes; it listens again when the page is back on screen, and never resumes speaking by itself.
 
@@ -158,7 +158,7 @@ Grant Voice a model in the machine's config, next to `settings` (a cheap model w
 | `settings.conversation.reasoning` | `off` (default), `minimal` or `low`. Anything else is refused, and the plugin's card says so. |
 | `settings.conversation.endSilenceMs` | How long you stay silent after a settled phrase before it counts as your turn: a whole number of milliseconds from 400 to 5000, default 1200. Anything else is refused on the card. |
 
-When a step fails, the status line says which and why: the model's refusal (no login on this machine, an unknown model, busy) or its error in its own words, a transcript that cannot be read, the microphone or transcription service ("Could not hear you: …"), or speech. After a model or speech failure the conversation keeps listening and your next words clear the line; after a microphone or transcription failure the microphone stays closed until you end and start the conversation again (or the page comes back from the background). A transcription service that ends a long connection is reconnected by itself. A run that was stopped, interrupted or failed while the conversation waited is announced in one fixed line, without the model.
+When a step fails, the page's state line says which and why, in the problem style: the model's refusal (no login on this machine, an unknown model, busy) or its error in its own words, a transcript that cannot be read, the microphone or transcription service ("Could not hear you: …"), or speech. After a model or speech failure the conversation keeps listening and your next words clear the line; after a microphone or transcription failure the microphone stays closed until you end and start the conversation again (or the page comes back from the background). A transcription service that ends a long connection is reconnected by itself. A run that was stopped, interrupted or failed while the conversation waited is announced in one fixed line, without the model.
 
 ### Move a key out of public settings
 

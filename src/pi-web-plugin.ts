@@ -22,8 +22,8 @@ import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
  * text lands through the same insert path the keyboard uses, and its
  * configuration is the plugin's own namespaced block rather than a pair of
  * keys the core contract had to name. Reading replies aloud (readAloud.ts)
- * adds the Voice control beside Dictate, a Read aloud button on replies, and
- * the Voice page in Go to, where conversation mode starts.
+ * adds a Read aloud button on replies and the Voice page in Go to, where
+ * conversation mode starts; Dictate is the plugin's only composer control.
  */
 
 /**
@@ -43,8 +43,6 @@ interface DictationRun {
 function composerScopeKey(composer: Pick<ComposerRuntimeContext, "machineId" | "sessionId">): string {
   return JSON.stringify([composer.machineId ?? null, composer.sessionId ?? null]);
 }
-
-const CONVERSATION_RUNNING_REASON = "Not available during a conversation";
 
 const plugin: PiWebPlugin = {
   apiVersion: 2,
@@ -98,8 +96,6 @@ const plugin: PiWebPlugin = {
     }
 
     function openListening(callbacks: ListeningCallbacks): { readonly stop: () => void } {
-      // A conversation's microphone is the only recogniser: a dictation still running stops first, keeping what it heard.
-      for (const run of runs) void run.controller.stop();
       const route = chooseDictationRoute(config);
       if (route.kind !== "live") {
         const reason = cannotListenThrough(route);
@@ -134,6 +130,7 @@ const plugin: PiWebPlugin = {
             run.state = next;
             if (next.kind !== "listening") dictationBase = undefined;
             if (next.kind === "idle") runs.delete(run);
+            readAloud.dictationHoldsMic([...runs].some((each) => isVoiceCaptureActive(each.state)));
             composer.requestUpdate();
           },
           onTranscript: (text) => {
@@ -163,24 +160,21 @@ const plugin: PiWebPlugin = {
           slot: "trailing",
           title: "Dictate",
           icon: context.svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0"></path><path d="M12 18v3"></path></svg>`,
-          available: () => dictationOffered(config),
-          enabled: (composer) => !readAloud.conversationRunning() && dictationEnabled(runOf(composer)?.state ?? { kind: "idle" }, composer),
-          disabledReason: () => (readAloud.conversationRunning() ? CONVERSATION_RUNNING_REASON : undefined),
+          available: (composer) => {
+            readAloud.composerSeen(composer);
+            return dictationOffered(config);
+          },
+          enabled: (composer) => dictationEnabled(runOf(composer)?.state ?? { kind: "idle" }, composer),
           status: (composer) => {
             const run = runOf(composer);
             return run === undefined ? undefined : dictationStatus(run.state);
           },
           run: async (composer) => {
             if (!dictationOffered(config) || composer.signal?.aborted === true) return;
-            // A host that draws no disabled state still runs nothing beside a conversation.
-            if (readAloud.conversationRunning()) {
-              composer.notify(CONVERSATION_RUNNING_REASON, "info");
-              return;
-            }
             readAloud.micOpened();
             await runFor(composer).controller.toggle(config);
           },
-        }, readAloud.composer],
+        }],
         messageActions: [readAloud.messageAction],
         workspacePanels: [readAloud.page],
       },

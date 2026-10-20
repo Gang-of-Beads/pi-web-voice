@@ -89,14 +89,14 @@ type PlayerState =
 export interface ReadAloudPlayerDeps {
   readonly engine: () => SpeechEngine;
   readonly maxChars: () => number;
-  /** Redraw the composer. */
+  /** Redraw what shows the reading. */
   readonly onChange: () => void;
   readonly describeError: (error: unknown) => string;
 }
 
-const READING_LINE: ComposerStatusLine = { text: "Reading the reply… tap Voice to stop", severity: "info" };
+const READING_LINE: ComposerStatusLine = { text: "Reading the reply…", severity: "info" };
 const BACKGROUND_STOPPED_LINE: ComposerStatusLine = { text: "Stopped: the app went to the background", severity: "info" };
-const BLOCKED_LINE: ComposerStatusLine = { text: "Tap Voice to allow speech on this device", severity: "problem" };
+const BLOCKED_LINE: ComposerStatusLine = { text: "Tap Read the last reply to allow speech on this device", severity: "problem" };
 const NO_WORDS_LINE: ComposerStatusLine = { text: "This reply has no words to read", severity: "info" };
 const STOPPED_LINE: ComposerStatusLine = { text: "Speech stopped", severity: "problem" };
 

@@ -84,7 +84,7 @@ export type ConversationEvent =
   | { readonly kind: "send-refused" }
   | { readonly kind: "page-hidden" }
   | { readonly kind: "page-visible" }
-  /** The session was left, or the reader ended the conversation (the Voice control, or End on the page). */
+  /** The session was left, or the reader ended the conversation (End on the page). */
   | { readonly kind: "stop" }
   /** A step failed (listening, model, speech, transcript read, token); the line names it. */
   | { readonly kind: "step-failed" };

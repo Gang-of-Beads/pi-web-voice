@@ -1247,9 +1247,9 @@ async function speakPieces(pieces, synthesize, signal) {
     if (signal.aborted) return;
   }
 }
-var READING_LINE = { text: "Reading the reply\u2026 tap Voice to stop", severity: "info" };
+var READING_LINE = { text: "Reading the reply\u2026", severity: "info" };
 var BACKGROUND_STOPPED_LINE = { text: "Stopped: the app went to the background", severity: "info" };
-var BLOCKED_LINE = { text: "Tap Voice to allow speech on this device", severity: "problem" };
+var BLOCKED_LINE = { text: "Tap Read the last reply to allow speech on this device", severity: "problem" };
 var NO_WORDS_LINE = { text: "This reply has no words to read", severity: "info" };
 var STOPPED_LINE = { text: "Speech stopped", severity: "problem" };
 var ReadAloudPlayer = class {
@@ -1412,6 +1412,7 @@ var NO_GRANT_LINE = problem("Conversation needs a model granted in config (plugi
 var NO_CWD_LINE = problem("Cannot read this session's reply here");
 var NOTHING_LINE = info("Nothing to report yet; listening");
 var RESUMED_LINE = info("Resumed; listening");
+var DICTATING_LINE = info("Listening paused while you dictate");
 var CLOSED_LINE = problem("Could not hear you: the speech service keeps closing the connection");
 var SEND_REFUSALS = {
   left: problem("You left this session; nothing was sent"),
@@ -1518,22 +1519,6 @@ function modelReadiness(answer) {
 function scopeKey(scope) {
   return JSON.stringify([scope.machineId, scope.sessionId]);
 }
-function composerScope(composer) {
-  const { machineId, sessionId } = composer;
-  return machineId === void 0 || sessionId === void 0 ? void 0 : { machineId, sessionId };
-}
-var PRESENTATION_WORDS = {
-  off: "Listening\u2026",
-  listening: "Listening\u2026",
-  "waiting-for-agent": "Listening\u2026",
-  briefing: "Thinking\u2026",
-  speaking: "Speaking\u2026",
-  thinking: "Thinking\u2026",
-  confirming: "Listening\u2026",
-  sending: "Sending\u2026",
-  paused: "Paused\u2026",
-  failed: "Listening\u2026"
-};
 function excerpt(text) {
   return text.length > MAX_STATUS_CHARS ? `${text.slice(0, MAX_STATUS_CHARS)}\u2026` : text;
 }
@@ -1543,6 +1528,7 @@ function pageVisible() {
 function createConversation(context, deps) {
   let active;
   const runs = /* @__PURE__ */ new Set();
+  let dictating = false;
   function describeError(error) {
     return context.ui?.describeError(error) ?? (error instanceof Error ? error.message : String(error));
   }
@@ -1779,7 +1765,7 @@ function createConversation(context, deps) {
     none: () => void 0
   };
   function syncMic(c) {
-    const wanted = active === c && micWanted(c.situation.state, deps.duplex(), c.micBroken);
+    const wanted = active === c && !dictating && micWanted(c.situation.state, deps.duplex(), c.micBroken);
     if (wanted && c.listener === void 0) openMic(c);
     else if (!wanted && c.listener !== void 0) closeMic(c);
   }
@@ -1828,6 +1814,7 @@ function createConversation(context, deps) {
     });
   }
   function statusLine(c) {
+    if (dictating && c.situation.state !== "failed" && micWanted(c.situation.state, deps.duplex(), c.micBroken)) return DICTATING_LINE;
     if (c.note !== void 0) return c.note;
     const heard = c.listener !== void 0 && c.liveText !== "" ? info(`Listening\u2026 ${excerpt(c.liveText)}`) : void 0;
     switch (c.situation.state) {
@@ -1853,10 +1840,6 @@ function createConversation(context, deps) {
         return c.failure ?? problem("Conversation stopped");
     }
   }
-  function presentationOf(c) {
-    const word = c.situation.state === "failed" && c.micBroken ? "Not listening." : PRESENTATION_WORDS[c.situation.state];
-    return { title: `${word} Tap to end the conversation.`, pressed: true };
-  }
   const onVisibilityChange = () => {
     if (active !== void 0) step(active, { kind: pageVisible() ? "page-visible" : "page-hidden" });
   };
@@ -1867,7 +1850,6 @@ function createConversation(context, deps) {
   return {
     offered: () => context.callOperation !== void 0 && context.ui !== void 0 && context.sessions !== void 0 && deps.listening.unavailable() === void 0,
     isOn: (scope) => activeFor(scope) !== void 0,
-    running: () => active !== void 0,
     start: (composer, scope, cwd) => {
       deps.unlockSpeech();
       if (active !== void 0) step(active, { kind: "stop" });
@@ -1916,13 +1898,11 @@ function createConversation(context, deps) {
       const c = activeFor(scope);
       return c === void 0 ? void 0 : { speaking: c.situation.state === "speaking", keptOut: c.situation.state === "confirming" && c.situation.proposal === "kept-out" };
     },
-    noteComposer: (composer) => {
-      const c = activeFor(composerScope(composer));
-      if (c !== void 0 && composer.signal?.aborted !== true) c.composer = composer;
-    },
-    presentation: (scope) => {
-      const c = activeFor(scope);
-      return c === void 0 ? void 0 : presentationOf(c);
+    dictationHoldsMic: (holds) => {
+      if (dictating === holds) return;
+      dictating = holds;
+      if (active !== void 0) syncMic(active);
+      deps.redraw();
     },
     status: (scope) => {
       const c = activeFor(scope);
@@ -2039,7 +2019,7 @@ function renderVoicePage(html, ui, view, actions) {
             <div class="actions">${view.conversation.kind === "on" ? html`${button({ label: "End conversation", run: actions.end })}${view.conversation.speaking ? button({ label: "Stop speaking", run: actions.stopSpeaking }) : null}${view.conversation.keptOut ? button({ label: `Use ${ASSISTANT_LABEL}'s draft`, run: actions.useProposal }) : null}` : button({ label: "Start conversation", primary: true, disabled: !view.conversation.canStart, run: actions.start })}</div>
             ${view.conversation.kind === "off" && view.conversation.why !== void 0 ? html`<p class="note">${view.conversation.why}</p>` : null}
             ${view.conversation.kind === "on" && view.conversation.state !== void 0 ? statusLine(view.conversation.state) : null}
-            <p class="note">${ASSISTANT_LABEL} tells you what it did when a reply ends and talks it over with you; what you agree on becomes the draft. While the conversation is on, the microphone listens all the time; the speaker button in the composer ends it.</p>`}
+            <p class="note">${ASSISTANT_LABEL} tells you what it did when a reply ends and talks it over with you; what you agree on becomes the draft. While the conversation is on, the microphone listens all the time, except while you dictate.</p>`}
       </section>
       <section>
         <h2>Preview</h2>
@@ -2172,6 +2152,42 @@ function createBrowserSpeechEngine(synthesis) {
   };
 }
 
+// src/sessionComposer.ts
+function scopeKey2(composer) {
+  const { machineId, sessionId } = composer;
+  return machineId === void 0 || sessionId === void 0 ? void 0 : JSON.stringify([machineId, sessionId]);
+}
+function createSessionComposers() {
+  const newest = /* @__PURE__ */ new Map();
+  let drawn;
+  return {
+    note: (composer) => {
+      drawn = composer;
+      const key = scopeKey2(composer);
+      if (key !== void 0 && composer.signal?.aborted !== true) newest.set(key, composer);
+    },
+    forSession: (scope) => {
+      const key = scopeKey2(scope);
+      if (key === void 0 || !newest.has(key)) return void 0;
+      const current = () => newest.get(key);
+      return {
+        get draft() {
+          return current()?.draft ?? "";
+        },
+        replaceDraft: (text) => {
+          current()?.replaceDraft(text);
+        },
+        get send() {
+          return current()?.send;
+        }
+      };
+    },
+    redraw: () => {
+      drawn?.requestUpdate();
+    }
+  };
+}
+
 // src/readAloud.ts
 var READ_REPLIES_KEY = "pi-web-voice.read-replies";
 var DUPLEX_KEY = "pi-web-voice.duplex";
@@ -2183,20 +2199,20 @@ var REPLY_NOTICES = {
   unsupported: { text: "Reading the last reply needs a newer PI WEB on this machine", severity: "problem" }
 };
 var NO_CWD_LINE2 = { text: "Cannot read this reply here", severity: "problem" };
-var UNKNOWN_END_LINE = { text: "Could not tell how the run ended; tap Voice to hear the last reply", severity: "info" };
+var UNKNOWN_END_LINE = { text: "Could not tell how the run ended; tap Read the last reply to hear it", severity: "info" };
 function isReplyNoticeKind(kind) {
   return Object.hasOwn(REPLY_NOTICES, kind);
 }
 function field2(value, key) {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : void 0;
 }
-function scopeKey2(scope) {
+function scopeKey3(scope) {
   return JSON.stringify([scope.machineId, scope.sessionId]);
 }
 function factScope(session) {
   return { machineId: session.machineId, sessionId: session.sessionId };
 }
-function composerScope2(composer) {
+function composerScope(composer) {
   const { machineId, sessionId } = composer;
   return machineId === void 0 || sessionId === void 0 ? void 0 : { machineId, sessionId };
 }
@@ -2248,15 +2264,12 @@ function readRepliesOn() {
 function pageVisible2() {
   return typeof document === "undefined" || document.visibilityState === "visible";
 }
-var ROW_STYLE = "display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:44px;box-sizing:border-box;padding:0 12px;border:1px solid var(--pi-border);border-radius:8px;background:var(--pi-surface);color:var(--pi-text);font:inherit;text-align:left;cursor:pointer";
-var NOTE_STYLE = "margin:0;color:var(--pi-muted);font-size:0.9em";
 function createReadAloud(context, deps) {
   const { html, svg } = context;
   let ownMachineId;
   let onScreen;
-  let redrawComposer;
   let redrawPage;
-  let composerOnScreen;
+  const composers = createSessionComposers();
   let model;
   let audio;
   const cwds = /* @__PURE__ */ new Map();
@@ -2297,23 +2310,20 @@ function createReadAloud(context, deps) {
     return model?.autoSend === true ? storedSendMode() : "draft";
   }
   function redraw() {
-    redrawComposer?.();
+    composers.redraw();
     redrawPage?.();
   }
   function rememberCwd(scope, cwd) {
-    if (cwd !== void 0 && cwd !== "") cwds.set(scopeKey2(scope), cwd);
+    if (cwd !== void 0 && cwd !== "") cwds.set(scopeKey3(scope), cwd);
   }
   function cwdOf(scope) {
-    return cwds.get(scopeKey2(scope)) ?? context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.cwd;
+    return cwds.get(scopeKey3(scope)) ?? context.fleet?.sessions(scope.machineId).sessions.find((session) => session.sessionId === scope.sessionId)?.cwd;
   }
-  function learnComposer(composer2) {
-    redrawComposer = composer2.requestUpdate;
-    ownMachineId ??= composer2.machineId;
-    const scope = composerScope2(composer2);
-    if (scope !== void 0 && composer2.signal?.aborted !== true) {
-      onScreen = scope;
-      composerOnScreen = composer2;
-    }
+  function learnComposer(composer) {
+    ownMachineId ??= composer.machineId;
+    const scope = composerScope(composer);
+    if (scope !== void 0 && composer.signal?.aborted !== true) onScreen = scope;
+    composers.note(composer);
   }
   async function latestReplyWords(scope, cwd) {
     if (cwd === void 0) return { kind: "notice", line: NO_CWD_LINE2 };
@@ -2370,8 +2380,6 @@ function createReadAloud(context, deps) {
     })
   ];
   const icons = {
-    speaker: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>`,
-    stop: svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`,
     rowSpeaker: svg`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>`,
     rowStop: svg`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>`
   };
@@ -2379,87 +2387,6 @@ function createReadAloud(context, deps) {
     const settings = deps.settings();
     return settings.engine === "azure" ? `Speaks with the Azure voice ${settings.voice}.` : "Speaks with the browser voice (lower quality).";
   }
-  function toggleSwitch(key, event) {
-    storeSwitch(key, !switchOn(key));
-    const on = switchOn(key);
-    const target = event.currentTarget;
-    if (target instanceof HTMLElement) {
-      target.setAttribute("aria-checked", String(on));
-      const state = target.querySelector("[data-switch-state]");
-      if (state !== null) state.textContent = on ? "On" : "Off";
-    }
-    redraw();
-  }
-  function openDialog(scope) {
-    const ui = context.ui;
-    if (ui === void 0) return;
-    let handle;
-    const close = () => {
-      handle?.close();
-    };
-    const on = readRepliesOn();
-    const cwd = scope === void 0 ? void 0 : cwdOf(scope);
-    handle = ui.showDialog({
-      label: "Voice on this device",
-      presentation: "alert",
-      content: html`<div style="display:grid;gap:10px;padding:var(--pi-space-4,12px) var(--pi-space-5,16px)">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
-          <strong>Voice on this device</strong>
-          <button type="button" aria-label="Close" title="Close" style="display:inline-grid;place-items:center;min-width:44px;min-height:44px;border:0;background:none;color:inherit;cursor:pointer" @click=${close}>${ui.renderCloseIcon?.() ?? "Close"}</button>
-        </div>
-        <p style=${NOTE_STYLE}>${engineLabel()}</p>
-        ${context.sessions === void 0 ? html`<p style=${NOTE_STYLE}>Reading replies as they end needs a newer PI WEB.</p>` : html`<button type="button" role="switch" aria-checked=${String(on)} style=${ROW_STYLE} @click=${(event) => {
-        toggleSwitch(READ_REPLIES_KEY, event);
-      }}>
-              <span>Read replies aloud</span><span data-switch-state>${on ? "On" : "Off"}</span>
-            </button>
-            <p style=${NOTE_STYLE}>Each reply that ends while this page is on screen, on this device only.</p>`}
-        ${scope === void 0 ? null : html`<button type="button" style=${ROW_STYLE} @click=${() => {
-        close();
-        readLastReply(scope, cwd);
-      }}>Read the last reply</button>`}
-        ${conversation.offered() ? html`<p style=${NOTE_STYLE}>Conversation is on the Voice page in Go to.</p>` : null}
-      </div>`
-    });
-  }
-  const composer = {
-    id: "voice",
-    slot: "trailing",
-    title: "Voice",
-    icon: icons.speaker,
-    available: (composerContext) => {
-      learnComposer(composerContext);
-      conversation.noteComposer(composerContext);
-      return context.ui !== void 0 && engine() !== void 0;
-    },
-    enabled: (composerContext) => composerContext.sessionId !== void 0,
-    presentation: (composerContext) => {
-      const scope = composerScope2(composerContext);
-      if (conversation.isOn(scope)) return conversation.presentation(scope);
-      const reading = player.isReading(scope);
-      if (context.sessions === void 0) return reading ? { title: "Stop reading", icon: icons.stop } : void 0;
-      const pressed = readRepliesOn();
-      if (reading) return { title: "Stop reading", icon: icons.stop, pressed };
-      return pressed ? { title: "Voice: reading replies aloud", pressed } : { pressed };
-    },
-    status: (composerContext) => {
-      const scope = composerScope2(composerContext);
-      return conversation.status(scope) ?? player.status(scope);
-    },
-    run: (composerContext) => {
-      const scope = composerScope2(composerContext);
-      if (conversation.isOn(scope)) {
-        conversation.end(scope);
-        return;
-      }
-      engine()?.unlock();
-      const wasReading = player.isReading(scope);
-      player.voiceTapped();
-      if (wasReading) return;
-      if (context.openPage === void 0) openDialog(scope);
-      else context.openPage(`${context.runtimePluginId}:${VOICE_PAGE_ID}`);
-    }
-  };
   function rowScope(row) {
     return { machineId: row.machineId, sessionId: row.sessionId };
   }
@@ -2508,7 +2435,7 @@ function createReadAloud(context, deps) {
     const controls = conversation.controls(scope);
     if (controls !== void 0) return { kind: "on", state: conversation.status(scope), ...controls };
     if (model?.blocksStart === true) return { kind: "off", canStart: false, why: void 0 };
-    if (!sameScope(composerOnScreen === void 0 ? void 0 : composerScope2(composerOnScreen), scope)) {
+    if (composers.forSession(scope) === void 0) {
       return { kind: "off", canStart: false, why: "Conversation writes into this session's composer; open its chat first." };
     }
     return { kind: "off", canStart: true, why: void 0 };
@@ -2555,9 +2482,9 @@ function createReadAloud(context, deps) {
           if (scope !== void 0) readLastReply(scope, cwd);
         },
         start: () => {
-          const composerContext = composerOnScreen;
-          if (scope === void 0 || composerContext === void 0 || !sameScope(composerScope2(composerContext), scope)) return;
-          conversation.start(composerContext, scope, cwd);
+          const composer = scope === void 0 ? void 0 : composers.forSession(scope);
+          if (scope === void 0 || composer === void 0) return;
+          conversation.start(composer, scope, cwd);
         },
         stopReading: () => {
           player.voiceTapped();
@@ -2584,13 +2511,15 @@ function createReadAloud(context, deps) {
     }
   };
   return {
-    composer,
     messageAction,
     page,
+    composerSeen: learnComposer,
     micOpened: () => {
       player.micOpened();
     },
-    conversationRunning: () => conversation.running(),
+    dictationHoldsMic: (holds) => {
+      conversation.dictationHoldsMic(holds);
+    },
     dispose: () => {
       for (const unsubscribe of unsubscribers) unsubscribe?.();
       conversation.dispose();
@@ -2624,7 +2553,6 @@ function dictationStatus(state) {
 function composerScopeKey(composer) {
   return JSON.stringify([composer.machineId ?? null, composer.sessionId ?? null]);
 }
-var CONVERSATION_RUNNING_REASON = "Not available during a conversation";
 var plugin = {
   apiVersion: 2,
   name: "Voice",
@@ -2669,7 +2597,6 @@ var plugin = {
       return route.kind === "live" ? void 0 : cannotListenThrough(route);
     }
     function openListening(callbacks) {
-      for (const run of runs) void run.controller.stop();
       const route = chooseDictationRoute(config);
       if (route.kind !== "live") {
         const reason = cannotListenThrough(route);
@@ -2706,6 +2633,7 @@ var plugin = {
             run.state = next;
             if (next.kind !== "listening") dictationBase = void 0;
             if (next.kind === "idle") runs.delete(run);
+            readAloud.dictationHoldsMic([...runs].some((each) => isVoiceCaptureActive(each.state)));
             composer.requestUpdate();
           },
           onTranscript: (text) => {
@@ -2735,23 +2663,21 @@ var plugin = {
           slot: "trailing",
           title: "Dictate",
           icon: context.svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0"></path><path d="M12 18v3"></path></svg>`,
-          available: () => dictationOffered(config),
-          enabled: (composer) => !readAloud.conversationRunning() && dictationEnabled(runOf(composer)?.state ?? { kind: "idle" }, composer),
-          disabledReason: () => readAloud.conversationRunning() ? CONVERSATION_RUNNING_REASON : void 0,
+          available: (composer) => {
+            readAloud.composerSeen(composer);
+            return dictationOffered(config);
+          },
+          enabled: (composer) => dictationEnabled(runOf(composer)?.state ?? { kind: "idle" }, composer),
           status: (composer) => {
             const run = runOf(composer);
             return run === void 0 ? void 0 : dictationStatus(run.state);
           },
           run: async (composer) => {
             if (!dictationOffered(config) || composer.signal?.aborted === true) return;
-            if (readAloud.conversationRunning()) {
-              composer.notify(CONVERSATION_RUNNING_REASON, "info");
-              return;
-            }
             readAloud.micOpened();
             await runFor(composer).controller.toggle(config);
           }
-        }, readAloud.composer],
+        }],
         messageActions: [readAloud.messageAction],
         workspacePanels: [readAloud.page]
       },
