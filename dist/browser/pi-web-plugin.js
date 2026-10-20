@@ -1421,7 +1421,7 @@ var SEND_REFUSALS = {
   left: { line: problem("You left this session; nothing was sent") },
   empty: { line: problem("The draft is empty; nothing was sent") },
   "not-stored": { line: problem("This browser could not store the message; it is still in the composer") },
-  command: { line: problem(SPOKEN.en.commandNotSent), spoken: "commandNotSent" }
+  command: { line: problem("Your draft starts with a command, so I did not send it"), spoken: "commandNotSent" }
 };
 var NOT_SENT_LINE = problem("The message was not sent");
 var REFUSALS = {
