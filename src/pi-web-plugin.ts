@@ -7,7 +7,8 @@ import { VoiceController } from "./lib/voiceController.js";
 import { draftWithDictation } from "./lib/dictationDraft.js";
 import { isVoiceCaptureActive, type VoiceCaptureState } from "./lib/voiceCapture.js";
 import { parseVoiceSettings } from "./voiceSettings.js";
-import { dictationEnabled, dictationLabel, dictationOffered, dictationStatus } from "./composerVoice.js";
+import { dictationEnabled, dictationLabel, dictationOffered } from "./composerVoice.js";
+import { DictationNotice } from "./lib/dictationNotice.js";
 import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
 
 /**
@@ -31,6 +32,7 @@ import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
 interface DictationRun {
   readonly composer: ComposerRuntimeContext;
   readonly controller: VoiceController;
+  readonly notice: DictationNotice;
   state: VoiceCaptureState;
 }
 
@@ -57,10 +59,14 @@ const plugin: PiWebPlugin = {
 
     function startRun(composer: ComposerRuntimeContext): DictationRun {
       const previous = runOf(composer);
-      if (previous !== undefined) runs.delete(previous);
+      if (previous !== undefined) {
+        previous.notice.dispose();
+        runs.delete(previous);
+      }
       let dictationBase: string | undefined;
       const run: DictationRun = {
         composer,
+        notice: new DictationNotice(() => { composer.requestUpdate(); }),
         state: { kind: "idle" },
         controller: new VoiceController(
           {
@@ -78,6 +84,7 @@ const plugin: PiWebPlugin = {
           {
             onState: (next) => {
               run.state = next;
+              run.notice.update(next);
               if (next.kind !== "listening") dictationBase = undefined;
               if (next.kind === "idle") runs.delete(run);
               composer.requestUpdate();
@@ -93,7 +100,10 @@ const plugin: PiWebPlugin = {
           },
         ),
       };
-      composer.signal?.addEventListener("abort", () => { void run.controller.stop(); }, { once: true });
+      composer.signal?.addEventListener("abort", () => {
+        run.notice.dispose();
+        void run.controller.stop();
+      }, { once: true });
       runs.add(run);
       return run;
     }
@@ -114,7 +124,7 @@ const plugin: PiWebPlugin = {
           enabled: (composer) => dictationEnabled(runOf(composer)?.state ?? { kind: "idle" }, composer),
           status: (composer) => {
             const run = runOf(composer);
-            return run === undefined ? undefined : dictationStatus(run.state);
+            return run?.notice.status;
           },
           run: async (composer) => {
             if (!dictationOffered(config) || composer.signal?.aborted === true) return;
@@ -124,7 +134,10 @@ const plugin: PiWebPlugin = {
       },
       dispose: () => {
         unsubscribe?.();
-        for (const run of runs.values()) void run.controller.stop();
+        for (const run of runs.values()) {
+          run.notice.dispose();
+          void run.controller.stop();
+        }
         runs.clear();
       },
     };

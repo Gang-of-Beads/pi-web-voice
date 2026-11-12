@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { DictationNotice } from "./dictationNotice.js";
 import { dictationEnabled, dictationLabel, dictationOffered, dictationStatus } from "../composerVoice.js";
 import type { VoiceCaptureState } from "./voiceCapture.js";
 
@@ -25,7 +26,49 @@ describe("what dictation tells you while it runs", () => {
   ];
 
   it.each(cases)("says on screen what state %j is in", (state, text, severity) => {
-    expect(dictationStatus(state)).toEqual({ text, severity });
+    vi.useFakeTimers();
+    const changed = vi.fn();
+    const notice = new DictationNotice(changed);
+    try {
+      expect(dictationStatus(state)).toEqual({ text, severity });
+      notice.update(state);
+      const first = notice.status;
+      expect(first).toMatchObject({ text, severity });
+      if (severity === "problem") {
+        expect(first?.dismiss).toBeTypeOf("function");
+        vi.advanceTimersByTime(4_999);
+        expect(notice.status).toBe(first);
+        notice.update(state);
+        const renewed = notice.status;
+        first?.dismiss?.();
+        expect(notice.status).toBe(renewed);
+        vi.advanceTimersByTime(4_999);
+        expect(notice.status).toBe(renewed);
+        renewed?.dismiss?.();
+        expect(notice.status).toBeUndefined();
+        notice.update(state);
+        vi.advanceTimersByTime(5_000);
+        expect(notice.status).toBeUndefined();
+        expect(changed).toHaveBeenCalledTimes(2);
+      } else {
+        vi.advanceTimersByTime(10_000);
+        expect(notice.status).toBe(first);
+        expect(first?.dismiss).toBeUndefined();
+        expect(changed).not.toHaveBeenCalled();
+      }
+      notice.update(state);
+      notice.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(notice.status).toBeUndefined();
+      notice.update(state);
+      expect(notice.status).toBeUndefined();
+      vi.advanceTimersByTime(5_000);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(changed).toHaveBeenCalledTimes(severity === "problem" ? 2 : 0);
+    } finally {
+      notice.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it("stays quiet when nobody is dictating", () => {

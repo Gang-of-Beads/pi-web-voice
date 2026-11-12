@@ -154,6 +154,7 @@ describe("speaking into a deployment that can stream", () => {
     const streamed: string[] = [];
     let seenStates = 0;
     let feedText: ((text: string) => void) | undefined;
+    let fail: ((message: string) => void) | undefined;
     let stopped = false;
     const live = {
       start: () => Promise.resolve(),
@@ -161,7 +162,7 @@ describe("speaking into a deployment that can stream", () => {
     };
 
     const controller = new VoiceController(
-      { recorder: silentRecorder(), createLiveDictation: (onText) => { feedText = onText; return live; } },
+      { recorder: silentRecorder(), createLiveDictation: (onText, onError) => { feedText = onText; fail = onError; return live; } },
       { onState: () => { seenStates += 1; }, onTranscript: (text) => { streamed.push(text); } },
     );
 
@@ -175,6 +176,23 @@ describe("speaking into a deployment that can stream", () => {
     expect(streamed).toEqual(["你好", "你好，世界"]);
     expect(seenStates).toBeGreaterThan(0);
     expect(stopped).toBe(false);
+    expect(fail).toBeTypeOf("function");
+    fail?.("The dictation connection failed.");
+    expect(stopped).toBe(true);
+    expect(controller.getState()).toEqual({ kind: "error", message: "The dictation connection failed." });
+    expect(streamed).toEqual(["你好", "你好，世界"]);
+
+    let refusedStopped = false;
+    const refused = new VoiceController(
+      { recorder: silentRecorder(), createLiveDictation: () => ({ start: () => Promise.reject(new Error("401 Unauthorized")), stop: () => { refusedStopped = true; } }) },
+      { onState: () => undefined, onTranscript: () => undefined },
+    );
+    await refused.toggle({
+      endpoint: "https://example.test/speech",
+      streaming: { protocol: "azure-speech", url: "wss://example.test/stream" },
+    });
+    expect(refusedStopped).toBe(true);
+    expect(refused.getState()).toEqual({ kind: "error", message: "Live transcription failed: 401 Unauthorized" });
   });
 });
 

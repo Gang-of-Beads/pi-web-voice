@@ -173,14 +173,18 @@ export class VoiceController {
     this.setState({ kind: "listening" });
     this.live = create(
       (text) => { (this.callbacks.onLiveTranscript ?? this.callbacks.onTranscript)(text); },
-      (message) => { this.setState({ kind: "error", message }); },
+      (message) => { this.failLive(message); },
     );
     try {
       await this.live.start(socketUrl);
     } catch (error) {
-      this.live = undefined;
-      this.setState({ kind: "error", message: `Live transcription failed: ${errorText(error)}` });
+      this.failLive(`Live transcription failed: ${errorText(error)}`);
     }
+  }
+
+  private failLive(message: string): void {
+    this.closeLive();
+    this.setState({ kind: "error", message });
   }
 
   private async startListening(config: PiWebSpeechToTextConfig, authorization: WholeClipAuthorization): Promise<void> {
