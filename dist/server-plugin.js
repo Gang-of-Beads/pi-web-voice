@@ -194,7 +194,21 @@ function createStreamingTokenService(fetchImpl = fetch) {
 var PI_WEB_CAPABILITIES = {
   pluginLifecycle: "plugins.lifecycle",
   /** A plugin toggle applies live and the machine announces it with `plugins.changed` (B19 slice C). */
-  livePluginToggle: "plugins.live-toggle"
+  livePluginToggle: "plugins.live-toggle",
+  /** The session daemon answers a repeated create for the same directory and startup token with that one creation (r44). */
+  sessionCreateJoins: "sessions.create-joins",
+  /**
+   * The session daemon answers a join-only create (`joinOnly: true`) with the creation it holds for that directory and
+   * startup token, or `CREATION_UNKNOWN_CODE`, and never makes a session. Its own name, because a daemon that already
+   * advertised `sessions.create-joins` ignores `joinOnly` and creates (r44 round 3).
+   */
+  sessionCreateJoinOnly: "sessions.create-join-only",
+  /** The session daemon types a new terminal's `startCommand` into it once the shell has settled (owner report, 2026-10-21). */
+  terminalStartCommand: "terminals.start-command",
+  /** The web/API's access gate is on: this browser holds a sign-in cookie it can sign out of (docs/install.md). */
+  accessToken: "access-token",
+  /** The machine renames a project by renaming its folder, and moves the sessions and records that name it (owner, 2026-11-04). */
+  projectRename: "projects.rename"
 };
 var SESSION_UNREAD_CWD_MAX_LENGTH = 32 * 1024;
 var SESSION_NOTIFICATION_MESSAGE_BYTES = 8 * 1024;
@@ -204,14 +218,24 @@ var KNOWN_PI_WEB_CAPABILITIES = Object.values(PI_WEB_CAPABILITIES);
 var knownPiWebCapabilities = new Set(KNOWN_PI_WEB_CAPABILITIES);
 var WEB_RUNTIME_CAPABILITIES = [
   PI_WEB_CAPABILITIES.pluginLifecycle,
-  PI_WEB_CAPABILITIES.livePluginToggle
+  PI_WEB_CAPABILITIES.livePluginToggle,
+  PI_WEB_CAPABILITIES.projectRename
 ];
 var SESSIOND_RUNTIME_CAPABILITIES = [
-  PI_WEB_CAPABILITIES.livePluginToggle
+  PI_WEB_CAPABILITIES.livePluginToggle,
+  PI_WEB_CAPABILITIES.sessionCreateJoins,
+  PI_WEB_CAPABILITIES.sessionCreateJoinOnly,
+  PI_WEB_CAPABILITIES.terminalStartCommand,
+  PI_WEB_CAPABILITIES.projectRename
 ];
 var EFFECTIVE_CAPABILITY_REQUIREMENTS = {
   [PI_WEB_CAPABILITIES.pluginLifecycle]: ["web"],
-  [PI_WEB_CAPABILITIES.livePluginToggle]: ["web", "sessiond"]
+  [PI_WEB_CAPABILITIES.livePluginToggle]: ["web", "sessiond"],
+  [PI_WEB_CAPABILITIES.sessionCreateJoins]: ["sessiond"],
+  [PI_WEB_CAPABILITIES.sessionCreateJoinOnly]: ["sessiond"],
+  [PI_WEB_CAPABILITIES.terminalStartCommand]: ["sessiond"],
+  [PI_WEB_CAPABILITIES.accessToken]: ["web"],
+  [PI_WEB_CAPABILITIES.projectRename]: ["web", "sessiond"]
 };
 
 // node_modules/@gang-of-beads/pi-web-plugin-api/dist/server-plugin-api.js

@@ -788,16 +788,19 @@ var VoiceController = class {
         (this.callbacks.onLiveTranscript ?? this.callbacks.onTranscript)(text);
       },
       (message) => {
-        this.setState({ kind: "error", message });
+        this.failLive(message);
       },
       protocol
     );
     try {
       await this.live.start(socketUrl);
     } catch (error) {
-      this.live = void 0;
-      this.setState({ kind: "error", message: `Live transcription failed: ${errorText2(error)}` });
+      this.failLive(`Live transcription failed: ${errorText2(error)}`);
     }
+  }
+  failLive(message) {
+    this.closeLive();
+    this.setState({ kind: "error", message });
   }
   async startListening(config, authorization) {
     this.captureAttempt += 1;
@@ -2589,6 +2592,48 @@ function dictationStatus(state) {
   return { text: "Listening\u2026", severity: "info" };
 }
 
+// src/lib/dictationNotice.ts
+var DictationNotice = class {
+  constructor(changed) {
+    this.changed = changed;
+    this.disposed = false;
+  }
+  get status() {
+    return this.line;
+  }
+  update(state) {
+    if (this.disposed) return;
+    this.clearTimer();
+    const status = dictationStatus(state);
+    if (status?.severity !== "problem") {
+      this.line = status;
+      return;
+    }
+    const notice = { ...status, dismiss: () => {
+      this.retire(notice);
+    } };
+    this.line = notice;
+    this.timer = setTimeout(() => {
+      this.retire(notice);
+    }, 5e3);
+  }
+  dispose() {
+    this.disposed = true;
+    this.clearTimer();
+    this.line = void 0;
+  }
+  retire(notice) {
+    if (this.line !== notice) return;
+    this.clearTimer();
+    this.line = void 0;
+    this.changed();
+  }
+  clearTimer() {
+    if (this.timer !== void 0) clearTimeout(this.timer);
+    this.timer = void 0;
+  }
+};
+
 // src/pi-web-plugin.ts
 function composerScopeKey(composer) {
   return JSON.stringify([composer.machineId ?? null, composer.sessionId ?? null]);
@@ -2663,14 +2708,21 @@ var plugin = {
     });
     function startRun(composer) {
       const previous = runOf(composer);
-      if (previous !== void 0) runs.delete(previous);
+      if (previous !== void 0) {
+        previous.notice.dispose();
+        runs.delete(previous);
+      }
       let dictationBase;
       const run = {
         composer,
+        notice: new DictationNotice(() => {
+          composer.requestUpdate();
+        }),
         state: { kind: "idle" },
         controller: createController({
           onState: (next) => {
             run.state = next;
+            run.notice.update(next);
             if (next.kind !== "listening") dictationBase = void 0;
             if (next.kind === "idle") runs.delete(run);
             readAloud.dictationHoldsMic([...runs].some((each) => isVoiceCaptureActive(each.state)));
@@ -2687,6 +2739,7 @@ var plugin = {
         })
       };
       composer.signal?.addEventListener("abort", () => {
+        run.notice.dispose();
         void run.controller.stop();
       }, { once: true });
       runs.add(run);
@@ -2710,7 +2763,7 @@ var plugin = {
           enabled: (composer) => dictationEnabled(runOf(composer)?.state ?? { kind: "idle" }, composer),
           status: (composer) => {
             const run = runOf(composer);
-            return run === void 0 ? void 0 : dictationStatus(run.state);
+            return run?.notice.status;
           },
           run: async (composer) => {
             if (!dictationOffered(config) || composer.signal?.aborted === true) return;
@@ -2724,7 +2777,10 @@ var plugin = {
       dispose: () => {
         unsubscribe?.();
         readAloud.dispose();
-        for (const run of runs.values()) void run.controller.stop();
+        for (const run of runs.values()) {
+          run.notice.dispose();
+          void run.controller.stop();
+        }
         runs.clear();
       }
     };

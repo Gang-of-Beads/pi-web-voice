@@ -2,7 +2,7 @@
 
 ## 0.1.1
 
-- A dictation failure no longer sits under the composer forever. It stays readable for eight seconds, then the control returns to idle, so a failed token fetch stops looking like a broken button. A refusal retires the same way, since a tap retries it. A newer state is never undone by an older failure's timer, and a live session that a service error left running is closed when the message retires instead of being left under an idle control.
+- The capture state now retires with the notice a failure and a refusal already raise: the notice leaves on its own after five seconds or by its close button, and the controller returns to idle shortly after, releasing the microphone. A failed token fetch stops looking like a broken button, and a refusal goes the same way because a tap retries it. A stale timer cannot undo a state that came back in the meantime.
 - A configured `azureSpeech.resource` whose `<resource>.cognitiveservices.azure.com` host does not exist made every token request end in a bare `fetch failed` before reaching Azure; the regional endpoint now takes over when the resource is left empty.
 
 ## 0.1.0

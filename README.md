@@ -68,6 +68,7 @@ Then restart the session daemon and reload the tab; a changed `settings` or `ser
 
 - **Live protocols.** A `streaming` block that names `browser`, or has no `url`, shows the reason in the composer instead of recording a clip. `streaming.tokenEndpoint` is ignored.
 - **Other services.** An `endpoint` with no `azureSpeech` block, such as a Whisper-compatible service on the same host, receives the clip as a form upload (`file`, plus `model` and `language` when set), without a credential.
+- **Failure messages.** A dictation failure stays above the input for five seconds, or until you close it with × on a host that supports dismissible composer statuses. Closing the message does not retry dictation, send anything or change the draft. Listening and transcription progress do not expire. A new failure gets its own five seconds.
 - **Sessions.** A dictation and its status line belong to the session you started it in. Switching to another session or machine stops the dictation and releases the microphone, and text that arrives afterwards goes into the draft of the session it was started in. A new session finishing its start while you dictate is not a switch: the dictation goes on in it.
 
 ### Live transcription services

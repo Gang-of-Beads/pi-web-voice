@@ -189,15 +189,19 @@ export class VoiceController {
     this.setState({ kind: "listening" });
     this.live = create(
       (text) => { (this.callbacks.onLiveTranscript ?? this.callbacks.onTranscript)(text); },
-      (message) => { this.setState({ kind: "error", message }); },
+      (message) => { this.failLive(message); },
       protocol,
     );
     try {
       await this.live.start(socketUrl);
     } catch (error) {
-      this.live = undefined;
-      this.setState({ kind: "error", message: `Live transcription failed: ${errorText(error)}` });
+      this.failLive(`Live transcription failed: ${errorText(error)}`);
     }
+  }
+
+  private failLive(message: string): void {
+    this.closeLive();
+    this.setState({ kind: "error", message });
   }
 
   private async startListening(config: PiWebSpeechToTextConfig, authorization: WholeClipAuthorization): Promise<void> {
@@ -305,10 +309,9 @@ export class VoiceController {
     this.callbacks.onState(state);
     // A failure is worth reading, not worth keeping: leaving it there made the
     // control look broken until the next tap, and a tap is exactly what clears
-    // it anyway. Nothing acted on the message, so it retires by itself. A live
-    // session survives a service error, so it has to be closed here too -
-    // otherwise the state says idle while the socket and the microphone keep
-    // running, and the next tap opens a second one over it.
+    // it anyway. Nothing acted on the message, so it retires by itself. A
+    // service error already closed its socket; closing again is cheap next to
+    // claiming idle while a session still holds the microphone.
     if (state.kind === "error" || state.kind === "denied") {
       setTimeout(() => {
         // Nothing cancels this timer, so a newer state has to: an old failure
