@@ -1,6 +1,6 @@
 {
   "name": "@gang-of-beads/pi-web-voice",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "PI WEB plugin for voice dictation: a Dictate button in the composer that turns speech into prompt text through Azure Speech, with the subscription key kept on the machine.",
   "license": "MIT",
   "type": "module",
