@@ -177,17 +177,19 @@ export class VoiceController {
       return;
     }
 
+    this.captureAttempt += 1;
+    const attempt = this.captureAttempt;
     this.elapsedMs = 0;
     this.setState({ kind: "listening" });
     this.live = create(
       (text) => { (this.callbacks.onLiveTranscript ?? this.callbacks.onTranscript)(text); },
-      (message) => { this.failLive(message); },
+      (message) => { if (attempt === this.captureAttempt) this.failLive(message); },
       protocol,
     );
     try {
       await this.live.start(socketUrl);
     } catch (error) {
-      this.failLive(`Live transcription failed: ${errorText(error)}`);
+      if (attempt === this.captureAttempt) this.failLive(`Live transcription failed: ${errorText(error)}`);
     }
   }
 
@@ -285,6 +287,8 @@ export class VoiceController {
       if (attempt === this.captureAttempt) this.setState({ kind: "error", message: `Recording failed: ${errorText(error)}` });
       return;
     }
+    // activeConfig is only ever a config the toggle already validated, so this
+    // branch is defensive and no test reaches it.
     if (!isDictationConfigured(config)) {
       if (attempt === this.captureAttempt) this.setState({ kind: "unavailable", reason: "Dictation is not configured." });
       return;

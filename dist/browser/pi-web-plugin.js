@@ -774,6 +774,8 @@ var VoiceController = class {
       this.setState({ kind: "unavailable", reason: "This page cannot stream dictation." });
       return;
     }
+    this.captureAttempt += 1;
+    const attempt = this.captureAttempt;
     this.elapsedMs = 0;
     this.setState({ kind: "listening" });
     this.live = create(
@@ -781,14 +783,14 @@ var VoiceController = class {
         (this.callbacks.onLiveTranscript ?? this.callbacks.onTranscript)(text);
       },
       (message) => {
-        this.failLive(message);
+        if (attempt === this.captureAttempt) this.failLive(message);
       },
       protocol
     );
     try {
       await this.live.start(socketUrl);
     } catch (error) {
-      this.failLive(`Live transcription failed: ${errorText2(error)}`);
+      if (attempt === this.captureAttempt) this.failLive(`Live transcription failed: ${errorText2(error)}`);
     }
   }
   failLive(message) {

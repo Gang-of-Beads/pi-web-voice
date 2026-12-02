@@ -272,7 +272,7 @@ describe("VoiceController", () => {
     expect(h.controller.getState()).toEqual({ kind: "idle" });
   });
 
-  it("keeps the text of a transcription the composer abandoned", async () => {
+  it("reports neither the text nor a second idle when a transcription lands after the composer was abandoned", async () => {
     let emit: ((level: number, elapsedMs: number) => void) | undefined;
     let finishTranscribe: (() => void) | undefined;
     const transcripts: string[] = [];
@@ -306,14 +306,30 @@ describe("VoiceController", () => {
     expect(controller.getState()).toEqual({ kind: "idle" });
   });
 
+  it("stays idle when a cancelled recording's stop fails late", async () => {
+    const h = harness({ stopError: new Error("stream closed") });
+    await h.controller.toggle(config);
+    h.frame(0.5);
+    for (let i = 0; i < 10; i += 1) h.frame(0.001);
+    h.controller.cancel();
+    await vi.waitFor(() => { expect(h.states.at(-1)?.kind).toBe("idle"); });
+
+    // The failure lands on an idle the composer already reported, so it must
+    // not put an error back up.
+    expect(h.states.filter((state) => state.kind === "error")).toHaveLength(0);
+    expect(h.transcripts).toEqual([]);
+    expect(h.controller.getState()).toEqual({ kind: "idle" });
+  });
+
   it("stays idle when a start the cancel superseded finishes late", async () => {
     let openMicrophone: (() => void) | undefined;
+    const cancel = vi.fn();
     const controller = new VoiceController(
       {
         recorder: {
           start: () => new Promise((resolve) => { openMicrophone = () => { resolve(); }; }),
           stop: () => Promise.resolve(new Blob(["audio"])),
-          cancel: () => { /* nothing was opened yet */ },
+          cancel,
         },
       },
       { onState: () => { /* nothing to record */ }, onTranscript: () => { /* nothing is said */ } },
@@ -321,10 +337,53 @@ describe("VoiceController", () => {
     const starting = controller.toggle(config);
 
     controller.cancel();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    // The device opens after the cancel: the late start must release it.
     openMicrophone?.();
     await starting;
 
+    expect(cancel).toHaveBeenCalledTimes(2);
     expect(controller.getState()).toEqual({ kind: "idle" });
+  });
+
+  it("stays idle when a live start the cancel superseded fails late", async () => {
+    const streaming: PiWebSpeechToTextConfig = { endpoint: "https://example.test/speech", streaming: { protocol: "azure-speech", url: "wss://example.test/stream" } };
+    let rejectStart: (() => void) | undefined;
+    const states: string[] = [];
+    const controller = new VoiceController(
+      {
+        recorder: silentRecorder(),
+        createLiveDictation: () => ({
+          start: () => new Promise<void>((_resolve, reject) => { rejectStart = () => { reject(new Error("401 Unauthorized")); }; }),
+          stop: () => { /* nothing was opened yet */ },
+        }),
+      },
+      { onState: (state) => states.push(state.kind), onTranscript: () => { /* nothing is said */ } },
+    );
+    const starting = controller.toggle(streaming);
+
+    controller.cancel();
+    rejectStart?.();
+    await starting;
+
+    expect(controller.getState()).toEqual({ kind: "idle" });
+    expect(states).not.toContain("error");
+
+    // A failure while the session is still live must still surface.
+    let fail: ((message: string) => void) | undefined;
+    const live = new VoiceController(
+      {
+        recorder: silentRecorder(),
+        createLiveDictation: (_onText, onError) => {
+          fail = onError;
+          return { start: () => Promise.resolve(), stop: () => { /* nothing was opened */ } };
+        },
+      },
+      { onState: () => { /* nothing to record */ }, onTranscript: () => { /* nothing is said */ } },
+    );
+    await live.toggle(streaming);
+    fail?.("The dictation connection failed.");
+    expect(live.getState()).toEqual({ kind: "error", message: "The dictation connection failed." });
   });
 
   it("leaves an idle controller idle", async () => {
