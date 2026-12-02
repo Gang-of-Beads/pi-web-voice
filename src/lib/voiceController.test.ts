@@ -259,6 +259,81 @@ describe("VoiceController", () => {
     }
   });
 
+  it("drops the capture and the device when the composer it dictated into goes away", async () => {
+    const h = harness({ transcript: "never inserted" });
+    await h.controller.toggle(config);
+    expect(h.controller.getState()).toEqual({ kind: "listening" });
+
+    h.controller.cancel();
+
+    expect(h.cancel).toHaveBeenCalled();
+    expect(h.stop).not.toHaveBeenCalled();
+    expect(h.transcripts).toEqual([]);
+    expect(h.controller.getState()).toEqual({ kind: "idle" });
+  });
+
+  it("keeps the text of a transcription the composer abandoned", async () => {
+    let emit: ((level: number, elapsedMs: number) => void) | undefined;
+    let finishTranscribe: (() => void) | undefined;
+    const transcripts: string[] = [];
+    const states: string[] = [];
+    const controller = new VoiceController(
+      {
+        recorder: {
+          start: (onFrame) => { emit = onFrame; return Promise.resolve(); },
+          stop: () => Promise.resolve(new Blob(["audio"])),
+          cancel: () => { /* the blob is already in hand */ },
+        },
+        transcribe: () => new Promise((resolve) => {
+          finishTranscribe = () => { resolve({ ok: true, text: "said into a dead composer" }); };
+        }),
+      },
+      { onState: (state) => states.push(state.kind), onTranscript: (text) => transcripts.push(text) },
+    );
+    await controller.toggle(config);
+    emit?.(0.5, 100);
+    void controller.toggle(config);
+    await vi.waitFor(() => { expect(controller.getState()).toEqual({ kind: "transcribing" }); });
+
+    controller.cancel();
+    // The upload lands after the composer is gone: neither the text nor a
+    // second idle may be reported.
+    finishTranscribe?.();
+    await vi.waitFor(() => { expect(states.at(-1)).toBe("idle"); });
+
+    expect(transcripts).toEqual([]);
+    expect(states.filter((kind) => kind === "idle")).toHaveLength(1);
+    expect(controller.getState()).toEqual({ kind: "idle" });
+  });
+
+  it("stays idle when a start the cancel superseded finishes late", async () => {
+    let openMicrophone: (() => void) | undefined;
+    const controller = new VoiceController(
+      {
+        recorder: {
+          start: () => new Promise((resolve) => { openMicrophone = () => { resolve(); }; }),
+          stop: () => Promise.resolve(new Blob(["audio"])),
+          cancel: () => { /* nothing was opened yet */ },
+        },
+      },
+      { onState: () => { /* nothing to record */ }, onTranscript: () => { /* nothing is said */ } },
+    );
+    const starting = controller.toggle(config);
+
+    controller.cancel();
+    openMicrophone?.();
+    await starting;
+
+    expect(controller.getState()).toEqual({ kind: "idle" });
+  });
+
+  it("leaves an idle controller idle", async () => {
+    const h = harness();
+    h.controller.cancel();
+    expect(h.cancel).toHaveBeenCalledTimes(1);
+    expect(h.states).toEqual([]);
+  });
+
   it("ignores frames once capture has ended", async () => {
     const h = harness();
     await h.controller.toggle(config);
@@ -320,6 +395,29 @@ describe("speaking into a deployment that can stream", () => {
     });
     expect(refusedStopped).toBe(true);
     expect(refused.getState()).toEqual({ kind: "error", message: "Live transcription failed: 401 Unauthorized" });
+  });
+
+  /** Abandoning the composer mid-stream drops the socket it was already feeding. */
+  it("stops the socket when the composer goes away mid-stream", async () => {
+    let stopped = false;
+    let feedText: ((text: string) => void) | undefined;
+    const controller = new VoiceController(
+      {
+        recorder: silentRecorder(),
+        createLiveDictation: (onText) => { feedText = onText; return { start: () => Promise.resolve(), stop: () => { stopped = true; } }; },
+      },
+      { onState: () => { /* nothing to record */ }, onTranscript: () => { /* the composer is gone */ } },
+    );
+    await controller.toggle({
+      endpoint: "https://example.test/speech",
+      streaming: { protocol: "azure-speech", url: "wss://example.test/stream" },
+    });
+    feedText?.("half a sentence");
+
+    controller.cancel();
+
+    expect(stopped).toBe(true);
+    expect(controller.getState()).toEqual({ kind: "idle" });
   });
 
   /**

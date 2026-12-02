@@ -35,7 +35,7 @@ export interface ReadAloud {
   readonly messageAction: MessageActionContribution;
   /** The Voice page in Go to. */
   readonly page: WorkspacePanelContribution;
-  /** Every context the Dictate control receives: which session the composer shows, and the conversation's composer. */
+  /** The composer on screen, reported from the Dictate control's `available`: which session it shows, and the conversation's composer. */
   composerSeen(composer: ComposerRuntimeContext): void;
   /** The microphone is opening (Dictate): speech stops so it does not dictate itself. */
   micOpened(): void;

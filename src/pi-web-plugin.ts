@@ -89,6 +89,7 @@ const plugin: PiWebPlugin = {
     /** Conversation mode listens only through a live recogniser: every utterance must end by itself, with words to show as they come. */
     function cannotListenThrough(route: Exclude<DictationRoute, { kind: "live" }>): string {
       if (route.kind === "refused") return `Conversation listens through live transcription: ${route.reason}`;
+      if (route.kind === "whole-clip") return "Conversation needs live transcription; set plugins.voice.settings.streaming (the endpoint is set already).";
       return "Conversation listens through live transcription; set plugins.voice.settings.endpoint and plugins.voice.settings.streaming.";
     }
 
@@ -152,7 +153,8 @@ const plugin: PiWebPlugin = {
    };
       composer.signal?.addEventListener("abort", () => {
         run.notice.dispose();
-        void run.controller.stop();
+        // The composer this dictation was inserting into is gone: keep nothing.
+        run.controller.cancel();
       }, { once: true });
       runs.add(run);
       return run;
@@ -170,6 +172,8 @@ const plugin: PiWebPlugin = {
           slot: "trailing",
           title: "Dictate",
           icon: context.svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0"></path><path d="M12 18v3"></path></svg>`,
+          // Also the one place read-aloud learns which composer is on screen:
+          // nothing else is asked about every composer, offered or not.
           available: (composer) => {
             readAloud.composerSeen(composer);
             return dictationOffered(config);
@@ -193,7 +197,7 @@ const plugin: PiWebPlugin = {
         readAloud.dispose();
         for (const run of runs.values()) {
           run.notice.dispose();
-          void run.controller.stop();
+          run.controller.cancel();
         }
         runs.clear();
       },

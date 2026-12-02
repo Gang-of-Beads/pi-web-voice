@@ -693,7 +693,7 @@ var VoiceController = class {
     this.callbacks = callbacks;
     this.state = { kind: "idle" };
     this.elapsedMs = 0;
-    /** Bumped by each start, so a start that awaited past a stop or a newer start gives up. */
+    /** Bumped by each start and each transcription, so an awaited one that a cancel superseded gives up. */
     this.captureAttempt = 0;
     this.routeStarters = {
       live: async (route) => {
@@ -734,9 +734,7 @@ var VoiceController = class {
       return;
     }
     if (next.kind === "idle") {
-      this.closeLive();
-      this.deps.recorder.cancel();
-      this.setState({ kind: "idle" });
+      this.cancel();
       return;
     }
     if (next.kind === "transcribing") {
@@ -751,17 +749,12 @@ var VoiceController = class {
     this.setState(next);
   }
   /**
-   * End capture the way a tap would: what was said is kept and the microphone
-   * is released. Used when the composer leaves the session the dictation
-   * started in.
-   */
-  async stop() {
-    if (isVoiceCaptureActive(this.state)) await this.toggle(this.activeConfig);
-  }
-  /**
-   * Release the microphone and keep nothing: no transcription, no text. Used
-   * when what was being said no longer has anywhere to go (conversation mode
-   * paused or ended).
+   * Drop the capture and keep nothing: release the microphone, report idle. A
+   * tap that abandons the dictation, a roll that heard nothing, a retired
+   * failure and - because the text would be inserted into a composer that is
+   * already gone - the composer's abort and the plugin's dispose all end here.
+   * A start that a newer one superseded releases the recorder itself instead,
+   * because by then the state this method would report is not that start's.
    */
   cancel() {
     this.captureAttempt += 1;
@@ -861,21 +854,24 @@ var VoiceController = class {
       return;
     }
     if (next.kind === "idle") {
-      this.deps.recorder.cancel();
+      this.cancel();
+      return;
     }
     this.setState(next);
   }
   async finish(config) {
+    this.captureAttempt += 1;
+    const attempt = this.captureAttempt;
     this.setState({ kind: "transcribing" });
     let audio;
     try {
       audio = await this.deps.recorder.stop();
     } catch (error) {
-      this.setState({ kind: "error", message: `Recording failed: ${errorText2(error)}` });
+      if (attempt === this.captureAttempt) this.setState({ kind: "error", message: `Recording failed: ${errorText2(error)}` });
       return;
     }
     if (!isDictationConfigured(config)) {
-      this.setState({ kind: "unavailable", reason: "Dictation is not configured." });
+      if (attempt === this.captureAttempt) this.setState({ kind: "unavailable", reason: "Dictation is not configured." });
       return;
     }
     const transcribe = this.deps.transcribe ?? transcribeAudio;
@@ -883,6 +879,7 @@ var VoiceController = class {
       fetch: this.deps.fetch ?? transcriberFetch(),
       ...this.bearerToken === void 0 ? {} : { bearerToken: this.bearerToken }
     });
+    if (attempt !== this.captureAttempt) return;
     if (!result.ok) {
       this.setState({ kind: "error", message: result.message });
       return;
@@ -896,9 +893,7 @@ var VoiceController = class {
     if (state.kind === "error" || state.kind === "denied") {
       setTimeout(() => {
         if (this.state !== state) return;
-        this.closeLive();
-        this.deps.recorder.cancel();
-        this.setState({ kind: "idle" });
+        this.cancel();
       }, ERROR_LINGER_MS);
     }
   }
@@ -2620,7 +2615,9 @@ var DictationNotice = class {
   dispose() {
     this.disposed = true;
     this.clearTimer();
+    const hadLine = this.line !== void 0;
     this.line = void 0;
+    if (hadLine) this.changed();
   }
   retire(notice) {
     if (this.line !== notice) return;
@@ -2675,6 +2672,7 @@ var plugin = {
     }
     function cannotListenThrough(route) {
       if (route.kind === "refused") return `Conversation listens through live transcription: ${route.reason}`;
+      if (route.kind === "whole-clip") return "Conversation needs live transcription; set plugins.voice.settings.streaming (the endpoint is set already).";
       return "Conversation listens through live transcription; set plugins.voice.settings.endpoint and plugins.voice.settings.streaming.";
     }
     function listeningUnavailable() {
@@ -2740,7 +2738,7 @@ var plugin = {
       };
       composer.signal?.addEventListener("abort", () => {
         run.notice.dispose();
-        void run.controller.stop();
+        run.controller.cancel();
       }, { once: true });
       runs.add(run);
       return run;
@@ -2756,6 +2754,8 @@ var plugin = {
           slot: "trailing",
           title: "Dictate",
           icon: context.svg`<svg class="prompt-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0"></path><path d="M12 18v3"></path></svg>`,
+          // Also the one place read-aloud learns which composer is on screen:
+          // nothing else is asked about every composer, offered or not.
           available: (composer) => {
             readAloud.composerSeen(composer);
             return dictationOffered(config);
@@ -2779,7 +2779,7 @@ var plugin = {
         readAloud.dispose();
         for (const run of runs.values()) {
           run.notice.dispose();
-          void run.controller.stop();
+          run.controller.cancel();
         }
         runs.clear();
       }

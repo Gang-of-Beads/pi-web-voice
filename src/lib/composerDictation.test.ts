@@ -64,7 +64,12 @@ describe("what dictation tells you while it runs", () => {
       expect(notice.status).toBeUndefined();
       vi.advanceTimersByTime(5_000);
       expect(vi.getTimerCount()).toBe(0);
-      expect(changed).toHaveBeenCalledTimes(severity === "problem" ? 2 : 0);
+      // A problem retires twice on its own; the two disposes repaint once, the
+      // second one having nothing left to clear.
+      const repaints = severity === "problem" ? 3 : 1;
+      expect(changed).toHaveBeenCalledTimes(repaints);
+      notice.dispose();
+      expect(changed).toHaveBeenCalledTimes(repaints);
     } finally {
       notice.dispose();
       vi.useRealTimers();

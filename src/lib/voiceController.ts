@@ -82,7 +82,7 @@ export class VoiceController {
   /** The token the current whole-clip recording will be uploaded with, if its route needs one. */
   private bearerToken: string | undefined;
   private elapsedMs = 0;
-  /** Bumped by each start, so a start that awaited past a stop or a newer start gives up. */
+  /** Bumped by each start and each transcription, so an awaited one that a cancel superseded gives up. */
   private captureAttempt = 0;
 
   constructor(
@@ -115,9 +115,7 @@ export class VoiceController {
     }
     if (next.kind === "idle") {
       // Abandoned before saying anything: release the device, keep nothing.
-      this.closeLive();
-      this.deps.recorder.cancel();
-      this.setState({ kind: "idle" });
+      this.cancel();
       return;
     }
     if (next.kind === "transcribing") {
@@ -134,18 +132,12 @@ export class VoiceController {
   }
 
   /**
-   * End capture the way a tap would: what was said is kept and the microphone
-   * is released. Used when the composer leaves the session the dictation
-   * started in.
-   */
-  async stop(): Promise<void> {
-    if (isVoiceCaptureActive(this.state)) await this.toggle(this.activeConfig);
-  }
-
-  /**
-   * Release the microphone and keep nothing: no transcription, no text. Used
-   * when what was being said no longer has anywhere to go (conversation mode
-   * paused or ended).
+   * Drop the capture and keep nothing: release the microphone, report idle. A
+   * tap that abandons the dictation, a roll that heard nothing, a retired
+   * failure and - because the text would be inserted into a composer that is
+   * already gone - the composer's abort and the plugin's dispose all end here.
+   * A start that a newer one superseded releases the recorder itself instead,
+   * because by then the state this method would report is not that start's.
    */
   cancel(): void {
     this.captureAttempt += 1;
@@ -230,6 +222,9 @@ export class VoiceController {
         : { kind: "error", message: `Microphone unavailable: ${errorText(error)}` });
       return;
     }
+    // A cancel or a newer start ended this attempt while the device opened, so
+    // the recorder is released here rather than through cancel(), whose idle it
+    // would now overwrite.
     if (!isVoiceCaptureActive(this.state)) this.deps.recorder.cancel();
   }
 
@@ -270,22 +265,28 @@ export class VoiceController {
       return;
     }
     if (next.kind === "idle") {
-      this.deps.recorder.cancel();
+      this.cancel();
+      return;
     }
     this.setState(next);
   }
 
   private async finish(config: PiWebSpeechToTextConfig | undefined): Promise<void> {
+    // Everything below awaits, and a cancel meanwhile means this attempt's
+    // ending has already been reported: it must not resurrect a state, and its
+    // text must not land in a composer that moved on.
+    this.captureAttempt += 1;
+    const attempt = this.captureAttempt;
     this.setState({ kind: "transcribing" });
     let audio: Blob;
     try {
       audio = await this.deps.recorder.stop();
     } catch (error) {
-      this.setState({ kind: "error", message: `Recording failed: ${errorText(error)}` });
+      if (attempt === this.captureAttempt) this.setState({ kind: "error", message: `Recording failed: ${errorText(error)}` });
       return;
     }
     if (!isDictationConfigured(config)) {
-      this.setState({ kind: "unavailable", reason: "Dictation is not configured." });
+      if (attempt === this.captureAttempt) this.setState({ kind: "unavailable", reason: "Dictation is not configured." });
       return;
     }
 
@@ -294,6 +295,7 @@ export class VoiceController {
       fetch: this.deps.fetch ?? transcriberFetch(),
       ...(this.bearerToken === undefined ? {} : { bearerToken: this.bearerToken }),
     });
+    if (attempt !== this.captureAttempt) return;
     if (!result.ok) {
       this.setState({ kind: "error", message: result.message });
       return;
@@ -319,9 +321,7 @@ export class VoiceController {
         // Nothing cancels this timer, so a newer state has to: an old failure
         // must not tear down a session that has come back since.
         if (this.state !== state) return;
-        this.closeLive();
-        this.deps.recorder.cancel();
-        this.setState({ kind: "idle" });
+        this.cancel();
       }, ERROR_LINGER_MS);
     }
   }

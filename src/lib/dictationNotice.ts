@@ -30,7 +30,9 @@ export class DictationNotice {
   dispose(): void {
     this.disposed = true;
     this.clearTimer();
+    const hadLine = this.line !== undefined;
     this.line = undefined;
+    if (hadLine) this.changed();
   }
 
   private retire(notice: ComposerStatusLine): void {
