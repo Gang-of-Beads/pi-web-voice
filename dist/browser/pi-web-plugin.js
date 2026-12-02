@@ -683,6 +683,7 @@ function voiceCaptureLabel(state, options) {
 }
 
 // src/lib/voiceController.ts
+var ERROR_LINGER_MS = 8e3;
 function transcriberFetch() {
   return globalThis.fetch.bind(globalThis);
 }
@@ -889,6 +890,14 @@ var VoiceController = class {
   setState(state) {
     this.state = state;
     this.callbacks.onState(state);
+    if (state.kind === "error" || state.kind === "denied") {
+      setTimeout(() => {
+        if (this.state !== state) return;
+        this.closeLive();
+        this.deps.recorder.cancel();
+        this.setState({ kind: "idle" });
+      }, ERROR_LINGER_MS);
+    }
   }
 };
 function isPermissionError(error) {

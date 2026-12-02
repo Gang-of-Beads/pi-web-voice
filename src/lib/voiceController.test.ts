@@ -10,7 +10,7 @@ const config: PiWebSpeechToTextConfig = { endpoint: "http://127.0.0.1:9000/trans
 function harness(options: {
   transcript?: string;
   transcribeError?: string;
-  startError?: Error;
+  startError?: Error | (() => Error | undefined);
   stopError?: Error;
 } = {}) {
   const states: VoiceCaptureState[] = [];
@@ -23,7 +23,8 @@ function harness(options: {
 
   const recorder: VoiceRecorder = {
     start: (onFrame) => {
-      if (options.startError !== undefined) return Promise.reject(options.startError);
+      const startError = typeof options.startError === "function" ? options.startError() : options.startError;
+      if (startError !== undefined) return Promise.reject(startError);
       emit = onFrame;
       return Promise.resolve();
     },
@@ -105,6 +106,21 @@ describe("VoiceController", () => {
     expect(h.controller.getState()).toEqual({ kind: "denied" });
   });
 
+  it("lets a refusal retire too, since a tap retries it the same way", async () => {
+    vi.useFakeTimers();
+    try {
+      const denied = Object.assign(new Error("denied"), { name: "NotAllowedError" });
+      const h = harness({ startError: denied });
+      await h.controller.toggle(config);
+      expect(h.controller.getState()).toEqual({ kind: "denied" });
+
+      vi.advanceTimersByTime(9_000);
+      expect(h.controller.getState()).toEqual({ kind: "idle" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("surfaces any other microphone failure instead of hanging on listening", async () => {
     const h = harness({ startError: new Error("no device") });
     await h.controller.toggle(config);
@@ -130,6 +146,66 @@ describe("VoiceController", () => {
     await h.controller.toggle(config);
 
     await vi.waitFor(() => { expect(h.controller.getState()).toMatchObject({ kind: "error" }); });
+  });
+
+  it("lets a failure retire on its own instead of sitting under the composer", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ startError: new Error("fetch failed") });
+      await h.controller.toggle(config);
+      expect(h.controller.getState()).toEqual({ kind: "error", message: "Microphone unavailable: fetch failed" });
+
+      // Readable for a while...
+      vi.advanceTimersByTime(5_000);
+      expect(h.controller.getState()).toEqual({ kind: "error", message: "Microphone unavailable: fetch failed" });
+
+      // ...then gone, so the control looks idle rather than broken.
+      vi.advanceTimersByTime(4_000);
+      expect(h.controller.getState()).toEqual({ kind: "idle" });
+      expect(h.states.map((state) => state.kind)).toEqual(["listening", "error", "idle"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a newer state when an older failure's timer runs out", async () => {
+    vi.useFakeTimers();
+    try {
+      let attempts = 0;
+      const h = harness({ startError: () => (attempts++ === 0 ? new Error("fetch failed") : undefined) });
+      await h.controller.toggle(config);
+      expect(h.controller.getState()).toEqual({ kind: "error", message: "Microphone unavailable: fetch failed" });
+
+      // The second attempt works; the first attempt's timer must not undo it.
+      await h.controller.toggle(config);
+      expect(h.controller.getState()).toEqual({ kind: "listening" });
+      vi.advanceTimersByTime(9_000);
+      expect(h.controller.getState()).toEqual({ kind: "listening" });
+      expect(h.states.map((state) => state.kind)).toEqual(["listening", "error", "listening"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retires once when two failures overlap", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ startError: new Error("fetch failed") });
+      await h.controller.toggle(config);
+      vi.advanceTimersByTime(4_000);
+      await h.controller.toggle(config);
+
+      // The older timer runs out first and answers only for its own failure.
+      vi.advanceTimersByTime(4_000);
+      expect(h.controller.getState()).toEqual({ kind: "error", message: "Microphone unavailable: fetch failed" });
+
+      // The newer one still retires, exactly once.
+      vi.advanceTimersByTime(4_000);
+      expect(h.controller.getState()).toEqual({ kind: "idle" });
+      expect(h.states.map((state) => state.kind)).toEqual(["listening", "error", "listening", "error", "idle"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("ignores frames once capture has ended", async () => {
@@ -175,6 +251,48 @@ describe("speaking into a deployment that can stream", () => {
     expect(streamed).toEqual(["你好", "你好，世界"]);
     expect(seenStates).toBeGreaterThan(0);
     expect(stopped).toBe(false);
+  });
+
+  /**
+   * A service error does not stop the session: the socket and the microphone
+   * stay up. Reporting idle over that would be a lie, and the next tap would
+   * open a second session on top of the first.
+   */
+  it("closes the session when a service error retires", async () => {
+    vi.useFakeTimers();
+    try {
+      let stopped = false;
+      const cancel = vi.fn();
+      const live = {
+        start: (_url: string) => Promise.resolve(),
+        stop: () => { stopped = true; },
+      };
+      const controller = new VoiceController(
+        {
+          recorder: { ...silentRecorder(), cancel },
+          createLiveDictation: (_onText, onError) => {
+            queueMicrotask(() => { onError("socket closed by the service"); });
+            return live;
+          },
+        },
+        { onState: () => { /* nothing to record */ }, onTranscript: () => { /* nothing is said */ } },
+      );
+
+      await controller.toggle({
+        endpoint: "https://example.test/speech",
+        streaming: { protocol: "azure-speech", url: "wss://example.test/stream" },
+      });
+      await vi.waitFor(() => { expect(controller.getState()).toMatchObject({ kind: "error" }); });
+      expect(stopped).toBe(false);
+
+      vi.advanceTimersByTime(9_000);
+
+      expect(stopped).toBe(true);
+      expect(cancel).toHaveBeenCalled();
+      expect(controller.getState()).toEqual({ kind: "idle" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

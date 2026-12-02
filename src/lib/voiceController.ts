@@ -22,6 +22,9 @@ import {
  * "Listening…" when something fails.
  */
 
+/** How long a failure stays visible before the control returns to idle. */
+const ERROR_LINGER_MS = 8_000;
+
 export interface VoiceRecorder {
   /** Begin capturing. Rejects if permission is refused or no device exists. */
   start(onFrame: (level: number, elapsedMs: number) => void): Promise<void>;
@@ -300,6 +303,22 @@ export class VoiceController {
   private setState(state: VoiceCaptureState): void {
     this.state = state;
     this.callbacks.onState(state);
+    // A failure is worth reading, not worth keeping: leaving it there made the
+    // control look broken until the next tap, and a tap is exactly what clears
+    // it anyway. Nothing acted on the message, so it retires by itself. A live
+    // session survives a service error, so it has to be closed here too -
+    // otherwise the state says idle while the socket and the microphone keep
+    // running, and the next tap opens a second one over it.
+    if (state.kind === "error" || state.kind === "denied") {
+      setTimeout(() => {
+        // Nothing cancels this timer, so a newer state has to: an old failure
+        // must not tear down a session that has come back since.
+        if (this.state !== state) return;
+        this.closeLive();
+        this.deps.recorder.cancel();
+        this.setState({ kind: "idle" });
+      }, ERROR_LINGER_MS);
+    }
   }
 }
 
