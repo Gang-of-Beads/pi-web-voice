@@ -208,6 +208,57 @@ describe("VoiceController", () => {
     }
   });
 
+  it("keeps the unconfigured reason visible instead of retiring it", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      await h.controller.toggle(undefined);
+      expect(h.controller.getState()).toEqual({ kind: "unavailable", reason: "Dictation is not configured." });
+
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(h.controller.getState()).toEqual({ kind: "unavailable", reason: "Dictation is not configured." });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not retire a transcription that is still running", async () => {
+    vi.useFakeTimers();
+    try {
+      let emit: ((level: number, elapsedMs: number) => void) | undefined;
+      let finishTranscribe: (() => void) | undefined;
+      const controller = new VoiceController(
+        {
+          recorder: {
+            start: (onFrame) => { emit = onFrame; return Promise.resolve(); },
+            stop: () => Promise.resolve(new Blob(["audio"])),
+            cancel: () => { /* the blob is already in hand */ },
+          },
+          transcribe: () => new Promise((resolve) => {
+            finishTranscribe = () => { resolve({ ok: true, text: "slow" }); };
+          }),
+        },
+        { onState: () => { /* nothing to record */ }, onTranscript: () => { /* nothing is said */ } },
+      );
+
+      await controller.toggle(config);
+      emit?.(0.5, 100);
+      void controller.toggle(config);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.getState()).toEqual({ kind: "transcribing" });
+
+      // A transcription slower than the linger must not be undone mid-flight.
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(controller.getState()).toEqual({ kind: "transcribing" });
+
+      finishTranscribe?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.getState()).toEqual({ kind: "idle" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("ignores frames once capture has ended", async () => {
     const h = harness();
     await h.controller.toggle(config);
@@ -289,7 +340,9 @@ describe("speaking into a deployment that can stream", () => {
         {
           recorder: { ...silentRecorder(), cancel },
           createLiveDictation: (_onText, onError) => {
-            queueMicrotask(() => { onError("socket closed by the service"); });
+            // Synchronous, so the session is registered after the error fires:
+            // only the retire can close it, which is what this test is about.
+            onError("socket closed by the service");
             return live;
           },
         },
@@ -301,11 +354,11 @@ describe("speaking into a deployment that can stream", () => {
         streaming: { protocol: "azure-speech", url: "wss://example.test/stream" },
       });
       await vi.waitFor(() => { expect(controller.getState()).toMatchObject({ kind: "error" }); });
-      // The error itself closes the socket; the microphone must not outlive it.
-      expect(stopped).toBe(true);
 
       vi.advanceTimersByTime(9_000);
 
+      // The microphone must not outlive the notice that retired it.
+      expect(stopped).toBe(true);
       expect(cancel).toHaveBeenCalled();
       expect(controller.getState()).toEqual({ kind: "idle" });
     } finally {

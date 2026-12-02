@@ -309,9 +309,11 @@ export class VoiceController {
     this.callbacks.onState(state);
     // A failure is worth reading, not worth keeping: leaving it there made the
     // control look broken until the next tap, and a tap is exactly what clears
-    // it anyway. Nothing acted on the message, so it retires by itself. A
-    // service error already closed its socket; closing again is cheap next to
-    // claiming idle while a session still holds the microphone.
+    // it anyway. Nothing acted on the message, so it retires by itself. Only a
+    // failure does: `unavailable` carries a reason worth leaving up, and a slow
+    // transcription is work in progress, not a notice to read. A service error
+    // already closed its socket; closing again is cheap next to claiming idle
+    // while a session still holds the microphone.
     if (state.kind === "error" || state.kind === "denied") {
       setTimeout(() => {
         // Nothing cancels this timer, so a newer state has to: an old failure
