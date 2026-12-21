@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- On a page that presents no composer controls (a frontend from a plugin in PI WEB's frontend runtime), the Voice page offers dictation itself: a **Dictate** section with one key, the same states on its own line, and the words written into the session's draft. Under PI WEB's own frontend nothing changes: Dictate stays in the composer and the page has no such section.
+
 ## 0.1.2
 
 - Abandoning a dictation now really abandons it: a composer that goes away (session or machine switched) or the plugin unloading cancels the capture, and a transcription that lands afterwards neither inserts its text into the gone composer nor re-reports an idle. A socket or microphone failure arriving after the cancel no longer paints an error back over it; a failure while the session is still live still shows. Dictate also abandons through one place now, including when a roll hears nothing and when a failure retires.

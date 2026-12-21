@@ -10,6 +10,7 @@ import type { SpeechCredential } from "./lib/speechTokenRequest.js";
 import type { LatestReply } from "./server/latestReply.js";
 import type { ReadAloudSettings } from "./voiceSettings.js";
 import { createSessionComposers } from "./sessionComposer.js";
+import { pageDictationTarget, type PageDictation } from "./pageDictation.js";
 
 /**
  * Reading replies aloud: the "Read aloud" button on assistant messages, the
@@ -143,6 +144,8 @@ export function createReadAloud(context: PluginActivationContext, deps: {
   readonly settings: () => ReadAloudSettings;
   readonly requestToken: () => Promise<SpeechCredential>;
   readonly listening: ConversationDeps["listening"];
+  /** Dictation from the Voice page, where the page presents no composer control. */
+  readonly dictation: PageDictation;
 }): ReadAloud {
   const { html, svg } = context;
   let ownMachineId: string | undefined;
@@ -153,6 +156,17 @@ export function createReadAloud(context: PluginActivationContext, deps: {
   let model: ModelReadiness | undefined;
   let audio: HTMLAudioElement | undefined;
   const cwds = new Map<string, string>();
+  /** Ends for a session when the reader leaves it: a dictation started from the page stops with it. */
+  const leaving = new Map<string, AbortController>();
+
+  function leftSignal(scope: SpeechScope): AbortSignal {
+    const key = scopeKey(scope);
+    const known = leaving.get(key);
+    if (known !== undefined) return known.signal;
+    const controller = new AbortController();
+    leaving.set(key, controller);
+    return controller.signal;
+  }
 
   const azure = createAzureSpeechEngine({
     audio: () => (audio ??= new Audio()),
@@ -265,6 +279,11 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     }),
     context.on?.("session-left", (event) => {
       if (sameScope(onScreen, event)) onScreen = undefined;
+      if (event.machineId !== undefined) {
+        const key = scopeKey({ machineId: event.machineId, sessionId: event.sessionId });
+        leaving.get(key)?.abort();
+        leaving.delete(key);
+      }
       player.sessionLeft(event);
       conversation.sessionLeft(event);
     }),
@@ -359,6 +378,9 @@ export function createReadAloud(context: PluginActivationContext, deps: {
       const { scope, cwd } = pageScope(panel);
       if (scope !== undefined && panel.composer !== undefined) composers.notePage(scope, panel.composer);
       const conversationView = pageConversation(scope);
+      const dictationTarget = scope !== undefined && panel.composer !== undefined && deps.dictation.offered()
+        ? pageDictationTarget(scope, panel.composer, redraw, leftSignal(scope))
+        : undefined;
       const view: VoicePageView = {
         sessionOnScreen: scope !== undefined,
         engineLine: engineLabel(),
@@ -367,6 +389,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
         model: conversationView.kind === "unavailable" ? undefined : model?.line,
         sendMode: { mode: sendMode(), autoSend: model?.autoSend },
         duplex: storedDuplex(),
+        dictation: !deps.dictation.offered() ? undefined : scope === undefined || dictationTarget === undefined ? "no-session" : deps.dictation.view(scope),
         conversation: conversationView,
         log: conversation.log(scope),
       };
@@ -383,6 +406,7 @@ export function createReadAloud(context: PluginActivationContext, deps: {
           conversation.start(composer, scope, cwd);
         },
         stopReading: () => { player.stopRequested(); },
+        toggleDictation: () => { if (dictationTarget !== undefined) void deps.dictation.toggle(dictationTarget); },
         end: () => { conversation.end(scope); },
         stopSpeaking: () => { conversation.stopSpeaking(scope); },
         useProposal: () => { conversation.useProposal(scope); },
@@ -401,6 +425,8 @@ export function createReadAloud(context: PluginActivationContext, deps: {
     dispose: () => {
       for (const unsubscribe of unsubscribers) unsubscribe?.();
       conversation.dispose();
+      for (const controller of leaving.values()) controller.abort();
+      leaving.clear();
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
       player.dispose();
       audio?.pause();

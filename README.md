@@ -84,6 +84,16 @@ The page connects to the socket itself, with a short-lived token the server part
 - **OpenAI Realtime compatible.** The page sends 24 kHz PCM16 audio as `input_audio_buffer.append` and reads `conversation.item.input_audio_transcription.delta` / `.completed`, with the token in the `openai-insecure-api-key.<token>` socket subprotocol and `intent=transcription` added to the url unless it names an `intent` or `model`. A self-hosted service must answer the `client_secrets` request with `{ "value": "<token>" }` and accept that token on its socket. Azure OpenAI's sockets take credentials only in headers, which a browser cannot set, so Azure OpenAI is not expected to work directly.
 - **Deepgram.** The page sends 16 kHz `linear16` audio with interim results on (`streaming.model` and `streaming.language` ride in the url) and passes the token as the `bearer` socket subprotocol. These Deepgram details were written from its published documentation without a live check; the plugin's card and the composer say what failed if the service disagrees.
 
+## Under another frontend
+
+PI WEB lets a plugin bring a frontend that draws the whole page in place of PI WEB's own. Such a page has no composer of PI WEB's and no keys on its messages, so **Dictate** and **Read aloud** are drawn nowhere there, and PI WEB tells the plugin so (`context.presents`). The Voice page, which every frontend is handed, then carries the plugin by itself:
+
+- A **Dictate** section appears on the page, once a service is configured: one key that reads **Dictate**, then **Stop dictating** while it listens, with the same states on the line under it. What you say is written into the session's draft, which is the draft such a frontend shows in the field you write in (`visit.draft`); with live transcription the words appear there as you speak.
+- **Read the last reply**, **Read replies aloud** and the conversation work as they do everywhere; the conversation's draft is that same draft, and "send it" sends it.
+- Reading one particular earlier reply needs the key on that reply, which only PI WEB's own frontend draws.
+
+Under PI WEB's own frontend, and on a PI WEB from before `presents`, nothing changes: Dictate stays in the composer and the page has no Dictate section.
+
 ## Read replies aloud
 
 Open the **Voice** page from **Go to**; it belongs to the session on screen. Dictate is the plugin's only button in the composer. The page's first section, **This device**:
