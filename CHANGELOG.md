@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.3
 
 - Installing the plugin from a local directory no longer makes Pi try to run that directory as an agent extension.
 
