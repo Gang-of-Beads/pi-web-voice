@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- On a page that presents no composer controls (a frontend from a plugin in PI WEB's frontend runtime), the Voice page offers dictation itself: a **Dictate** section with one key, the same states on its own line, and the words written into the session's draft. Under PI WEB's own frontend nothing changes: Dictate stays in the composer and the page has no such section.
+- Installing the plugin from a local directory no longer makes Pi try to run that directory as an agent extension.
+
+- Offer **Dictate** on the Voice page when a host does not show plugin controls in the composer. Dictation still writes to the current session’s draft. The official app keeps its existing composer button.
 
 ## 0.1.2
 

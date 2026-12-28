@@ -2,15 +2,7 @@ import type { ComposerRuntimeContext, ComposerStatusLine, PluginPanelComposer } 
 import { isVoiceCaptureActive, type VoiceCaptureState } from "./lib/voiceCapture.js";
 import type { SpeechScope } from "./lib/readAloudPlayer.js";
 
-/**
- * Dictation from the Voice page.
- *
- * Dictate is a control in PI WEB's composer. A frontend from a plugin draws the page without that
- * composer, so the control is drawn nowhere there, and PI WEB says so (`context.presents`). The
- * Voice page then offers the same dictation itself: one key, the same states on its own line, and
- * the words written into the session's draft through the page's composer, which is the draft such
- * a frontend shows in its own field.
- */
+/** A host without composer controls can offer dictation on the Voice page, targeting the same session draft. */
 
 /**
  * Where one dictation writes and who draws its state: what a run needs of the composer control's

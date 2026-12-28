@@ -27,10 +27,7 @@ import { pageDictationView, type DictationTarget, type PageDictation } from "./p
  * adds a Read aloud button on replies and the Voice page in Go to, where
  * conversation mode starts; Dictate is the plugin's only composer control.
  *
- * A frontend from a plugin presents neither composer controls nor message
- * actions (`context.presents`). There the Voice page offers dictation itself
- * (pageDictation.ts), with the same runs as the control, and reads the last
- * reply as it always could.
+ * When the host omits composer controls, the Voice page offers the same dictation runs.
  */
 
 /**
