@@ -2012,6 +2012,12 @@ function renderVoicePage(html, ui, view, actions) {
         ${view.reading.line === void 0 ? null : statusLine(view.reading.line)}
         <p class="note">${view.engineLine}</p>
       </section>
+      ${view.dictation === void 0 ? null : html`<section>
+        <h2>Dictate</h2>
+        ${view.dictation === "no-session" ? html`<p class="line">Open a session to dictate into its draft.</p>` : html`<div class="actions">${button({ label: view.dictation.label, disabled: view.dictation.disabled, run: actions.toggleDictation })}</div>
+            ${view.dictation.line === void 0 ? null : statusLine(view.dictation.line)}
+            <p class="note">What you say is written into this session's draft.</p>`}
+      </section>`}
       <section>
         <h2>Conversation</h2>
         ${view.model === void 0 ? null : statusLine(view.model)}
@@ -2227,6 +2233,28 @@ function createSessionComposers() {
   };
 }
 
+// src/pageDictation.ts
+function pageDictationTarget(scope, composer, requestUpdate, left) {
+  return {
+    machineId: scope.machineId,
+    sessionId: scope.sessionId,
+    get draft() {
+      return composer.draft();
+    },
+    insertText: (text) => {
+      composer.insertText(text);
+    },
+    replaceDraft: (text) => {
+      composer.setDraft(text);
+    },
+    requestUpdate,
+    signal: left
+  };
+}
+function pageDictationView(state, line) {
+  return { label: isVoiceCaptureActive(state) ? "Stop dictating" : "Dictate", disabled: state.kind === "transcribing", line };
+}
+
 // src/readAloud.ts
 var READ_REPLIES_KEY = "pi-web-voice.read-replies";
 var DUPLEX_KEY = "pi-web-voice.duplex";
@@ -2312,6 +2340,15 @@ function createReadAloud(context, deps) {
   let model;
   let audio;
   const cwds = /* @__PURE__ */ new Map();
+  const leaving = /* @__PURE__ */ new Map();
+  function leftSignal(scope) {
+    const key = scopeKey3(scope);
+    const known = leaving.get(key);
+    if (known !== void 0) return known.signal;
+    const controller = new AbortController();
+    leaving.set(key, controller);
+    return controller.signal;
+  }
   const azure = createAzureSpeechEngine({
     audio: () => audio ??= new Audio(),
     requestToken: deps.requestToken,
@@ -2414,6 +2451,11 @@ function createReadAloud(context, deps) {
     }),
     context.on?.("session-left", (event) => {
       if (sameScope(onScreen, event)) onScreen = void 0;
+      if (event.machineId !== void 0) {
+        const key = scopeKey3({ machineId: event.machineId, sessionId: event.sessionId });
+        leaving.get(key)?.abort();
+        leaving.delete(key);
+      }
       player.sessionLeft(event);
       conversation.sessionLeft(event);
     })
@@ -2500,6 +2542,7 @@ function createReadAloud(context, deps) {
       const { scope, cwd } = pageScope(panel);
       if (scope !== void 0 && panel.composer !== void 0) composers.notePage(scope, panel.composer);
       const conversationView = pageConversation(scope);
+      const dictationTarget = scope !== void 0 && panel.composer !== void 0 && deps.dictation.offered() ? pageDictationTarget(scope, panel.composer, redraw, leftSignal(scope)) : void 0;
       const view = {
         sessionOnScreen: scope !== void 0,
         engineLine: engineLabel(),
@@ -2508,6 +2551,7 @@ function createReadAloud(context, deps) {
         model: conversationView.kind === "unavailable" ? void 0 : model?.line,
         sendMode: { mode: sendMode(), autoSend: model?.autoSend },
         duplex: storedDuplex(),
+        dictation: !deps.dictation.offered() ? void 0 : scope === void 0 || dictationTarget === void 0 ? "no-session" : deps.dictation.view(scope),
         conversation: conversationView,
         log: conversation.log(scope)
       };
@@ -2528,6 +2572,9 @@ function createReadAloud(context, deps) {
         },
         stopReading: () => {
           player.stopRequested();
+        },
+        toggleDictation: () => {
+          if (dictationTarget !== void 0) void deps.dictation.toggle(dictationTarget);
         },
         end: () => {
           conversation.end(scope);
@@ -2563,6 +2610,8 @@ function createReadAloud(context, deps) {
     dispose: () => {
       for (const unsubscribe of unsubscribers) unsubscribe?.();
       conversation.dispose();
+      for (const controller of leaving.values()) controller.abort();
+      leaving.clear();
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
       player.dispose();
       audio?.pause();
@@ -2634,6 +2683,10 @@ var DictationNotice = class {
 };
 
 // src/pi-web-plugin.ts
+function pagePresents(context, kind) {
+  const presents = Reflect.get(context, "presents");
+  return typeof presents !== "function" || presents.call(context, kind) !== false;
+}
 function composerScopeKey(composer) {
   return JSON.stringify([composer.machineId ?? null, composer.sessionId ?? null]);
 }
@@ -2701,10 +2754,23 @@ var plugin = {
         live.stop();
       } };
     }
+    const pageDictation = {
+      offered: () => dictationOffered(config) && !pagePresents(context, "composer"),
+      view: (scope) => {
+        const run = runOf(scope);
+        return pageDictationView(run?.state ?? { kind: "idle" }, run?.notice.status);
+      },
+      toggle: async (target) => {
+        if (!dictationOffered(config) || target.signal?.aborted === true) return;
+        readAloud.micOpened();
+        await runFor(target).controller.toggle(config);
+      }
+    };
     const readAloud = createReadAloud(context, {
       settings: () => readAloudSettings,
       requestToken,
-      listening: { unavailable: listeningUnavailable, open: openListening }
+      listening: { unavailable: listeningUnavailable, open: openListening },
+      dictation: pageDictation
     });
     function startRun(composer) {
       const previous = runOf(composer);

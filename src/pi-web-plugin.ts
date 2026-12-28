@@ -1,4 +1,4 @@
-import type { ComposerRuntimeContext, PiWebPlugin, PluginSettings } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
+import type { PiWebPlugin, PluginSettings } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
 import { createBrowserVoiceRecorder } from "./lib/browserVoiceRecorder.js";
 import { LiveDictation, type LiveDictationDeps } from "./lib/liveDictation.js";
 import { captureMicrophoneSamples } from "./lib/microphoneSamples.js";
@@ -14,6 +14,7 @@ import { createReadAloud } from "./readAloud.js";
 import { dictationEnabled, dictationLabel, dictationOffered } from "./composerVoice.js";
 import { DictationNotice } from "./lib/dictationNotice.js";
 import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
+import { pageDictationView, type DictationTarget, type PageDictation } from "./pageDictation.js";
 
 /**
  * Voice as a plugin.
@@ -25,10 +26,22 @@ import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
  * keys the core contract had to name. Reading replies aloud (readAloud.ts)
  * adds a Read aloud button on replies and the Voice page in Go to, where
  * conversation mode starts; Dictate is the plugin's only composer control.
+ *
+ * When the host omits composer controls, the Voice page offers the same dictation runs.
  */
 
 /**
- * One dictation and the composer context it was started from. The context is
+ * Whether the page presents contributions of a kind (`context.presents`, PI WEB after 2.202612.8).
+ * A host from before it draws every kind it knows.
+ */
+function pagePresents(context: object, kind: string): boolean {
+  const presents: unknown = Reflect.get(context, "presents");
+  return typeof presents !== "function" || presents.call(context, kind) !== false;
+}
+
+/**
+ * One dictation and where it writes: the composer context it was started
+ * from, or the Voice page's composer (DictationTarget). The context is
  * bound to the machine and session the composer showed at that click, so the
  * run's text and its status stay with that session when the composer moves on.
  * A run is found by its context's scope as the context reports it now: a
@@ -36,13 +49,13 @@ import type { PiWebSpeechToTextConfig } from "./lib/voiceConfig.js";
  * stays the same session.
  */
 interface DictationRun {
-  readonly composer: ComposerRuntimeContext;
+  readonly composer: DictationTarget;
   readonly controller: VoiceController;
   readonly notice: DictationNotice;
   state: VoiceCaptureState;
 }
 
-function composerScopeKey(composer: Pick<ComposerRuntimeContext, "machineId" | "sessionId">): string {
+function composerScopeKey(composer: Pick<DictationTarget, "machineId" | "sessionId">): string {
   return JSON.stringify([composer.machineId ?? null, composer.sessionId ?? null]);
 }
 
@@ -55,7 +68,7 @@ const plugin: PiWebPlugin = {
     let endSilenceMs = conversationEndSilenceMs(context.settings);
     const runs = new Set<DictationRun>();
 
-    function runOf(composer: ComposerRuntimeContext): DictationRun | undefined {
+    function runOf(composer: Pick<DictationTarget, "machineId" | "sessionId">): DictationRun | undefined {
       const key = composerScopeKey(composer);
       return [...runs].find((run) => composerScopeKey(run.composer) === key);
     }
@@ -115,13 +128,27 @@ const plugin: PiWebPlugin = {
       return { stop: () => { live.stop(); } };
     }
 
+    const pageDictation: PageDictation = {
+      offered: () => dictationOffered(config) && !pagePresents(context, "composer"),
+      view: (scope) => {
+        const run = runOf(scope);
+        return pageDictationView(run?.state ?? { kind: "idle" }, run?.notice.status);
+      },
+      toggle: async (target) => {
+        if (!dictationOffered(config) || target.signal?.aborted === true) return;
+        readAloud.micOpened();
+        await runFor(target).controller.toggle(config);
+      },
+    };
+
     const readAloud = createReadAloud(context, {
       settings: () => readAloudSettings,
       requestToken,
       listening: { unavailable: listeningUnavailable, open: openListening },
+      dictation: pageDictation,
     });
 
-    function startRun(composer: ComposerRuntimeContext): DictationRun {
+    function startRun(composer: DictationTarget): DictationRun {
       const previous = runOf(composer);
       if (previous !== undefined) {
         previous.notice.dispose();
@@ -160,7 +187,7 @@ const plugin: PiWebPlugin = {
       return run;
     }
 
-    function runFor(composer: ComposerRuntimeContext): DictationRun {
+    function runFor(composer: DictationTarget): DictationRun {
       const current = runOf(composer);
       return current !== undefined && isVoiceCaptureActive(current.state) ? current : startRun(composer);
     }

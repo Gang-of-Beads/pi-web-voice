@@ -1,11 +1,13 @@
 import type { ComposerStatusLine, HtmlTemplateTag, PluginButton, PluginHostUi } from "@gang-of-beads/pi-web-plugin-api/plugin-api";
 import { ASSISTANT_LABEL, type ConversationLogEntry } from "./conversation.js";
 import type { Duplex, SendMode } from "./lib/conversationStep.js";
+import type { PageDictationView } from "./pageDictation.js";
 
 /**
  * The Voice page (Go to → Voice), drawn for the session on screen: this
- * device's reading, the conversation (its model, send mode, duplex and
- * state), and the preview of what was said and written. Inside the
+ * device's reading, dictation where the page has no composer control for it,
+ * the conversation (its model, send mode, duplex and state), and the preview
+ * of what was said and written. Inside the
  * conversation the assistant is one persona, "pi"; "Voice" names only the
  * page and its settings. The page only draws; readAloud.ts owns the state
  * and the actions.
@@ -40,6 +42,12 @@ export interface VoicePageView {
   readonly sendMode: { readonly mode: SendMode; readonly autoSend: boolean | undefined };
   /** This device's duplex: the microphone pauses while pi speaks, or keeps listening so the reader can cut in. */
   readonly duplex: Duplex;
+  /**
+   * Dictation from this page, where the page presents no composer control: the key and its line,
+   * `no-session` while no session takes the words, or undefined where the composer has the control
+   * or no service is configured.
+   */
+  readonly dictation: PageDictationView | "no-session" | undefined;
   readonly log: readonly ConversationLogEntry[] | undefined;
 }
 
@@ -49,6 +57,7 @@ export interface VoicePageActions {
   readonly toggleReadReplies: () => void;
   readonly readLastReply: () => void;
   readonly stopReading: () => void;
+  readonly toggleDictation: () => void;
   readonly start: () => void;
   readonly end: () => void;
   readonly stopSpeaking: () => void;
@@ -134,6 +143,14 @@ export function renderVoicePage(html: HtmlTemplateTag, ui: PluginHostUi | undefi
         ${view.reading.line === undefined ? null : statusLine(view.reading.line)}
         <p class="note">${view.engineLine}</p>
       </section>
+      ${view.dictation === undefined ? null : html`<section>
+        <h2>Dictate</h2>
+        ${view.dictation === "no-session"
+          ? html`<p class="line">Open a session to dictate into its draft.</p>`
+          : html`<div class="actions">${button({ label: view.dictation.label, disabled: view.dictation.disabled, run: actions.toggleDictation })}</div>
+            ${view.dictation.line === undefined ? null : statusLine(view.dictation.line)}
+            <p class="note">What you say is written into this session's draft.</p>`}
+      </section>`}
       <section>
         <h2>Conversation</h2>
         ${view.model === undefined ? null : statusLine(view.model)}

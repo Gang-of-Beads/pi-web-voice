@@ -84,6 +84,12 @@ The page connects to the socket itself, with a short-lived token the server part
 - **OpenAI Realtime compatible.** The page sends 24 kHz PCM16 audio as `input_audio_buffer.append` and reads `conversation.item.input_audio_transcription.delta` / `.completed`, with the token in the `openai-insecure-api-key.<token>` socket subprotocol and `intent=transcription` added to the url unless it names an `intent` or `model`. A self-hosted service must answer the `client_secrets` request with `{ "value": "<token>" }` and accept that token on its socket. Azure OpenAI's sockets take credentials only in headers, which a browser cannot set, so Azure OpenAI is not expected to work directly.
 - **Deepgram.** The page sends 16 kHz `linear16` audio with interim results on (`streaming.model` and `streaming.language` ride in the url) and passes the token as the `bearer` socket subprotocol. These Deepgram details were written from its published documentation without a live check; the plugin's card and the composer say what failed if the service disagrees.
 
+## Dictation in other apps
+
+In the official PI WEB app, **Dictate** stays in the composer. In an app that offers the **Voice** page but does not show plugin controls in its composer, look for **Dictate** on that page instead. It appears when dictation is configured and the host reports `context.presents("composer") === false`. Older hosts keep their existing controls.
+
+Dictated words go into the open session’s draft. With live transcription, the draft updates as you speak. Choose **Stop dictating** to finish. The Voice page also offers **Read the last reply** and the conversation controls when available. To read a specific earlier reply, the app needs to show the **Read aloud** action on that reply.
+
 ## Read replies aloud
 
 Open the **Voice** page from **Go to**; it belongs to the session on screen. Dictate is the plugin's only button in the composer. The page's first section, **This device**:

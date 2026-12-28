@@ -30,6 +30,9 @@
   "publishConfig": {
     "access": "public"
   },
+  "pi": {
+    "extensions": []
+  },
   "piWeb": {
     "plugins": [
       {

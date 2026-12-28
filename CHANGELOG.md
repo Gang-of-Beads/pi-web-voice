@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Installing the plugin from a local directory no longer makes Pi try to run that directory as an agent extension.
+
+- Offer **Dictate** on the Voice page when a host does not show plugin controls in the composer. Dictation still writes to the current session’s draft. The official app keeps its existing composer button.
+
 ## 0.1.2
 
 - Abandoning a dictation now really abandons it: a composer that goes away (session or machine switched) or the plugin unloading cancels the capture, and a transcription that lands afterwards neither inserts its text into the gone composer nor re-reports an idle. A socket or microphone failure arriving after the cancel no longer paints an error back over it; a failure while the session is still live still shows. Dictate also abandons through one place now, including when a roll hears nothing and when a failure retires.
